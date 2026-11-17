@@ -1,0 +1,45 @@
+---
+title: "data_preprocessing"
+output: html_document
+date: "2026-11-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Initial Data Preprocessing
+
+This Rmarkdown file will be shared for the preprocessing of the data and initial feature engineering.
+
+```{r}
+# Include dependencies (add additional packages as needed)
+library(nflreadr)
+library(ggplot2)
+library(Rtsne)
+library(dplyr)
+```
+
+## Initial cleaning
+
+```{r}
+# TODO: import the data and do initial cleaning
+```
+
+## Feature Engineering
+
+```{r}
+# TODO: derive and add team consistency and strength of schedule (SOS), as well as any other new features
+```
+
+## Linear Dimensionality Reduction
+
+```{r}
+# TODO: use PCA with singular value decomposition to produce a new reduced dataset
+```
+
+## Nonlinear Dimensionality Reduction
+
+```{r}
+# TODO: explore nonlinear dimensionality reduction methods (e.g. T-SNE)
+```
