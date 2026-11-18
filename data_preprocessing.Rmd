@@ -15,6 +15,10 @@ This Rmarkdown file will be shared for the preprocessing of the data and initial
 ```{r}
 # Include dependencies (add additional packages as needed)
 library(nflreadr)
+library(nflfastR)
+library(nflplotR)
+library(nflseedR)
+library(tidyverse)
 library(ggplot2)
 library(Rtsne)
 library(dplyr)
@@ -24,6 +28,90 @@ library(dplyr)
 
 ```{r}
 # TODO: import the data and do initial cleaning
+
+# Main data cleaning code
+i <- 1
+seasons <- 2014:2025
+pbp_list <- vector("list", length = length(seasons))
+combined_list <- vector("list", length = length(seasons))
+
+# Get play-by-play data for the regular season
+for(i in seq_along(seasons)){
+  pbp_year <- nflreadr::load_pbp(year - 1) %>% 
+    dplyr::filter(season_type == "REG") %>%
+    dplyr::filter(!is.na(posteam) & (rush == 1 | pass == 1)) %>%
+    mutate(team = replace_values(home_team, "BLT" ~ "BAL", "HST" ~ "HOU", "SL" ~ "STL", "ARZ" ~ "ARI", "CLV" ~ "CLE", "OAK" ~ "LV", "SD" ~ "LAC", "STL" ~ "LA")) %>%
+    mutate(away_team = replace_values(home_team, "BLT" ~ "BAL", "HST" ~ "HOU", "SL" ~ "STL", "ARZ" ~ "ARI", "CLV" ~ "CLE", "OAK" ~ "LV", "SD" ~ "LAC", "STL" ~ "LA")) %>%
+    mutate(team = replace_values(posteam, "BLT" ~ "BAL", "HST" ~ "HOU", "SL" ~ "STL", "ARZ" ~ "ARI", "CLV" ~ "CLE", "OAK" ~ "LV", "SD" ~ "LAC", "STL" ~ "LA")) %>%
+    mutate(team = replace_values(defteam, "BLT" ~ "BAL", "HST" ~ "HOU", "SL" ~ "STL", "ARZ" ~ "ARI", "CLV" ~ "CLE", "OAK" ~ "LV", "SD" ~ "LAC", "STL" ~ "LA"))
+  
+  offense <- pbp_year %>%
+    dplyr::group_by(team = posteam) %>%
+    dplyr::summarise(off_epa = mean(epa, na.rm = TRUE))
+  
+  defense <- pbp_year %>%
+    dplyr::group_by(team = defteam) %>%
+    dplyr::summarise(def_epa = mean(epa, na.rm = TRUE))
+  
+  combined_list[[i]] <- offense %>% dplyr::inner_join(defense, by = "team")
+  pbp_list[[i]] <- pbp_year
+}
+
+pbp <- bind_rows(pbp_list)
+combined <- bind_rows(combined_list)
+# Aggregate teams' offensive and defensive EPAs per play
+combined <- combined %>% summarise(across(where(is.numeric), \(x) mean(x, na.rm = TRUE)), .by = team)
+```
+
+## Visualization
+
+```{r}
+# Example code provided from nflplotR documentation
+pbp <- nflreadr::load_pbp(2023) |> 
+  dplyr::filter(season_type == "REG") |>
+  dplyr::filter(!is.na(posteam) & (rush == 1 | pass == 1))
+
+offense <- pbp |>
+  dplyr::group_by(team = posteam) |>
+  dplyr::summarise(off_epa = mean(epa, na.rm = TRUE))
+
+defense <- pbp |>
+  dplyr::group_by(team = defteam) |>
+  dplyr::summarise(def_epa = mean(epa, na.rm = TRUE))
+
+combined <- offense |>
+  dplyr::inner_join(defense, by = "team")
+
+qbs <- pbp |>
+  dplyr::filter(pass == 1 | rush == 1) |>
+  dplyr::filter(down %in% 1:4) |>
+  dplyr::group_by(id) |>
+  dplyr::summarise(
+    name = dplyr::first(name),
+    team = dplyr::last(posteam),
+    plays = dplyr::n(),
+    qb_epa = mean(qb_epa, na.ram = TRUE)
+  ) |>
+  dplyr::filter(plays > 200) |>
+  dplyr::slice_max(qb_epa, n = 10)
+
+ggplot2::ggplot(combined, aes(x = off_epa, y = def_epa)) +
+  ggplot2::geom_abline(slope = -1.5, intercept = seq(0.4, -0.3, -0.1), alpha = .2) +
+  nflplotR::geom_mean_lines(aes(x0 = off_epa , y0 = def_epa)) +
+  nflplotR::geom_nfl_logos(aes(team_abbr = team), width = 0.065, alpha = 0.7) +
+  ggplot2::labs(
+    x = "Offense EPA/play",
+    y = "Defense EPA/play",
+    caption = "Data: @nflfastR",
+    title = "2023 NFL Offensive and Defensive EPA per Play"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    plot.title.position = "plot",
+    plot.background = ggplot2::element_rect(fill = "#F0F0F0")
+  ) +
+  ggplot2::scale_y_reverse()
 ```
 
 ## Feature Engineering
