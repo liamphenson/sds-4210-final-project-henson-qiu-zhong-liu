@@ -1,0 +1,318 @@
+---
+title: "data preprocessing fix & features engineering"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-11-19"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Initial Data Preprocessing
+
+This Rmarkdown file will be shared for the preprocessing of the data and initial feature engineering.
+
+```{r}
+# Include dependencies (add additional packages as needed)
+library(nflreadr)
+library(nflfastR)
+library(nflplotR)
+library(nflseedR)
+library(tidyverse)
+library(ggplot2)
+library(Rtsne)
+library(dplyr)
+```
+
+## Initial cleaning
+
+```{r}
+# Historical seasons
+seasons <- 2014:2025
+
+# Standardize historical team abbreviations
+standardize_team <- function(x) {
+  dplyr::recode(
+    x,
+    "BLT" = "BAL",
+    "HST" = "HOU",
+    "ARZ" = "ARI",
+    "CLV" = "CLE",
+    "SL"  = "LA",
+    "STL" = "LA",
+    "OAK" = "LV",
+    "SD"  = "LAC",
+    .default = x
+  )
+}
+
+pbp_list <- vector("list", length(seasons))
+combined_list <- vector("list", length(seasons))
+
+for (i in seq_along(seasons)) {
+
+  current_season <- seasons[i]
+
+  # Load regular-season play-by-play data
+  pbp_year <- nflreadr::load_pbp(current_season) %>%
+    dplyr::filter(
+      season_type == "REG",
+      !is.na(posteam),
+      rush == 1 | pass == 1
+    ) %>%
+    dplyr::mutate(
+      posteam = standardize_team(posteam),
+      defteam = standardize_team(defteam)
+    )
+
+  # Offensive EPA per play
+  offense <- pbp_year %>%
+    dplyr::group_by(team = posteam) %>%
+    dplyr::summarise(
+      off_epa = mean(epa, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Defensive EPA per play
+  defense <- pbp_year %>%
+    dplyr::group_by(team = defteam) %>%
+    dplyr::summarise(
+      def_epa = mean(epa, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Combine team-level statistics
+  combined_list[[i]] <- offense %>%
+    dplyr::inner_join(defense, by = "team") %>%
+    dplyr::mutate(season = current_season)
+
+  pbp_list[[i]] <- pbp_year
+}
+
+# Combine all seasons
+pbp <- dplyr::bind_rows(pbp_list)
+
+combined <- dplyr::bind_rows(combined_list) %>%
+  dplyr::select(season, team, off_epa, def_epa)
+
+# Verify the result
+dim(combined)
+head(combined)
+table(combined$season)
+```
+
+
+## Visualization
+
+```{r}
+# Example code provided from nflplotR documentation
+pbp_2023 <- nflreadr::load_pbp(2023) |>
+  dplyr::filter(
+    season_type == "REG",
+    !is.na(posteam),
+    rush == 1 | pass == 1
+  )
+
+offense <- pbp |>
+  dplyr::group_by(team = posteam) |>
+  dplyr::summarise(off_epa = mean(epa, na.rm = TRUE))
+
+defense <- pbp |>
+  dplyr::group_by(team = defteam) |>
+  dplyr::summarise(def_epa = mean(epa, na.rm = TRUE))
+
+combined_2023 <- offense |>
+  dplyr::inner_join(defense, by = "team")
+
+qbs <- pbp |>
+  dplyr::filter(pass == 1 | rush == 1) |>
+  dplyr::filter(down %in% 1:4) |>
+  dplyr::group_by(id) |>
+  dplyr::summarise(
+    name = dplyr::first(name),
+    team = dplyr::last(posteam),
+    plays = dplyr::n(),
+    qb_epa = mean(qb_epa, na.ram = TRUE)
+  ) |>
+  dplyr::filter(plays > 200) |>
+  dplyr::slice_max(qb_epa, n = 10)
+
+ggplot2::ggplot(combined, aes(x = off_epa, y = def_epa)) +
+  ggplot2::geom_abline(slope = -1.5, intercept = seq(0.4, -0.3, -0.1), alpha = .2) +
+  nflplotR::geom_mean_lines(aes(x0 = off_epa , y0 = def_epa)) +
+  nflplotR::geom_nfl_logos(aes(team_abbr = team), width = 0.065, alpha = 0.7) +
+  ggplot2::labs(
+    x = "Offense EPA/play",
+    y = "Defense EPA/play",
+    caption = "Data: @nflfastR",
+    title = "2023 NFL Offensive and Defensive EPA per Play"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    plot.title.position = "plot",
+    plot.background = ggplot2::element_rect(fill = "#F0F0F0")
+  ) +
+  ggplot2::scale_y_reverse()
+```
+
+# Feature Engineering 
+
+## Step 1: Measure Performance Consistency
+```{r}
+# Load historical regular-season schedules
+schedule_data <- nflreadr::load_schedules(2014:2025) %>%
+  dplyr::filter(game_type == "REG") %>%
+  dplyr::select(season, week, home_team, away_team,home_score, away_score)
+
+# Check dimensions and missing values
+dim(schedule_data)
+colSums(is.na(schedule_data))
+```
+
+## Step 2: Create team-level game observations
+```{r}
+# Home team perspective
+home_games <- schedule_data %>%
+  dplyr::transmute(season,week,team = home_team,opponent = away_team,
+    point_diff = home_score - away_score)
+
+# Away team perspective
+away_games <- schedule_data %>%
+  dplyr::transmute(season,week,team = away_team,opponent = home_team,
+    point_diff = away_score - home_score)
+
+# Combine home and away observations
+team_games <- dplyr::bind_rows(home_games,away_games)
+
+dim(team_games)
+head(team_games)
+```
+
+## Step 3: Calculate team performance consistency
+```{r}
+consistency_data <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(consistency_sd = sd(point_diff, na.rm = TRUE),
+    games_played = dplyr::n(),.groups = "drop")
+
+dim(consistency_data)
+head(consistency_data)
+
+# Check games played per team-season
+table(consistency_data$games_played)
+```
+
+
+## Step 4: Calculate historical team winning percentages
+```{r}
+team_records <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(wins = sum(point_diff > 0),losses = sum(point_diff < 0),
+    ties = sum(point_diff == 0),games_played = dplyr::n(),
+    win_pct = (wins + 0.5 * ties) / games_played,.groups = "drop")
+
+dim(team_records)
+head(team_records)
+summary(team_records$win_pct)
+```
+
+## Step 5: Match each game with the opponent's win percentage
+```{r}
+opponent_records <- team_records %>%
+  dplyr::select(season,opponent = team,opponent_win_pct = win_pct)
+
+team_games_sos <- team_games %>%
+  dplyr::left_join(opponent_records,by = c("season", "opponent"))
+
+dim(team_games_sos)
+head(team_games_sos)
+
+# Check for missing opponent winning percentages
+sum(is.na(team_games_sos$opponent_win_pct))
+```
+
+## Step 6: Calculate Strength of Schedule (SOS)
+```{r}
+sos_data <- team_games_sos %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(sos = mean(opponent_win_pct),.groups = "drop")
+
+dim(sos_data)
+head(sos_data)
+summary(sos_data$sos)
+```
+
+## Step 7: Combine engineered features
+```{r}
+engineered_features <- consistency_data %>%
+  dplyr::select(season, team, consistency_sd) %>%
+  dplyr::inner_join(sos_data,by = c("season", "team"))
+
+# Check the combined feature dataset
+dim(engineered_features)
+head(engineered_features)
+
+# Check for missing values
+colSums(is.na(engineered_features))
+
+# Check for duplicate team-season observations
+engineered_features %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+```
+## Combine engineered features
+```{r}
+# Planned integration (next step)
+model_data <- combined %>%
+  dplyr::left_join(engineered_features,by = c("season", "team"))
+
+dim(model_data)
+head(model_data)
+```
+
+## Data integrity check 
+```{r}
+# Check missing values in the integrated dataset
+colSums(is.na(model_data))
+
+# Check for duplicate team-season combinations
+model_data %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+
+# Confirm observations per season
+table(model_data$season)
+```
+
+## Step 8: Standardize historical team abbreviations
+```{r}
+engineered_features <- engineered_features %>%
+  dplyr::mutate(team = standardize_team(team))
+
+# Rebuild the integrated dataset
+model_data <- combined %>%
+  dplyr::left_join(engineered_features,by = c("season", "team"))
+
+dim(model_data)
+colSums(is.na(model_data))
+
+# Check for duplicate team-season observations
+model_data %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+```
+
+## Linear Dimensionality Reduction
+
+```{r}
+# TODO: use PCA with singular value decomposition to produce a new reduced dataset
+```
+
+## Nonlinear Dimensionality Reduction
+
+```{r}
+# TODO: explore nonlinear dimensionality reduction methods (e.g. T-SNE)
+```
