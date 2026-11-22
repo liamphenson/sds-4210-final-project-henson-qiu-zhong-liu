@@ -1,0 +1,142 @@
+## Linear Dimensionality Reduction
+
+```{r}
+# TODO: use PCA with singular value decomposition to produce a new reduced dataset
+# Use previously downloaded 2014–2025 play-by-play data
+pbp_full <- dplyr::bind_rows(pbp_list)
+
+# Offensive statistics
+offense_features <- pbp_full %>%
+  group_by(season, team = posteam) %>%
+  summarise(
+    off_epa = mean(epa, na.rm = TRUE),
+    pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    off_success = mean(success, na.rm = TRUE),
+    pass_success = mean(success[pass == 1], na.rm = TRUE),
+    rush_success = mean(success[rush == 1], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Defensive statistics
+defense_features <- pbp_full %>%
+  group_by(season, team = defteam) %>%
+  summarise(
+    def_epa = mean(epa, na.rm = TRUE),
+    def_pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    def_rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    def_success = mean(success, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Combine offensive and defensive features
+expanded_features <- offense_features %>%
+  inner_join(defense_features,
+             by = c("season", "team"))
+
+# Add consistency and strength of schedule
+pca_data_12 <- expanded_features %>%
+  left_join(engineered_features,
+            by = c("season", "team"))
+
+# Select exactly 12 features
+pca_feature_names <- c(
+  "off_epa", "pass_epa", "rush_epa",
+  "off_success", "pass_success", "rush_success",
+  "def_epa", "def_pass_epa", "def_rush_epa",
+  "def_success", "consistency_sd", "sos"
+)
+
+# Verify that we have 12 dimensions
+length(pca_feature_names)
+dim(pca_data_12)
+colSums(is.na(pca_data_12))
+
+```
+Rename 
+```{r}
+engineered_features_fixed <- engineered_features %>%
+  dplyr::mutate(
+    team = dplyr::recode(
+      team,
+      "STL" = "LA",
+      "SL"  = "LA",
+      "SD"  = "LAC",
+      "OAK" = "LV",
+      "BLT" = "BAL",
+      "HST" = "HOU",
+      "ARZ" = "ARI",
+      "CLV" = "CLE"
+    )
+  )
+pca_data_12 <- expanded_features %>%
+  dplyr::left_join(
+    engineered_features_fixed,
+    by = c("season", "team")
+  )
+```
+Check the importance of the component 
+```{r}
+# Select 12 numerical features
+pca_feature_names <- c(
+  "off_epa", "pass_epa", "rush_epa",
+  "off_success", "pass_success", "rush_success",
+  "def_epa", "def_pass_epa", "def_rush_epa",
+  "def_success", "consistency_sd", "sos"
+)
+
+pca_x <- pca_data_12 %>%
+  dplyr::select(dplyr::all_of(pca_feature_names))
+
+# Check feature variability
+stopifnot(
+  all(is.finite(as.matrix(pca_x))),
+  all(sapply(pca_x, sd) > 0)
+)
+
+# PCA using Singular Value Decomposition
+pca_fit <- prcomp(
+  pca_x,
+  center = TRUE,
+  scale. = TRUE
+)
+
+# View PCA summary
+summary(pca_fit)
+```
+```{r}
+variance <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+cumulative_variance <- cumsum(variance)
+pca_summary <- data.frame(
+  PC = paste0("PC", seq_along(variance)),
+  Explained = round(variance * 100, 2),
+  Cumulative = round(cumulative_variance * 100, 2)
+)
+print(pca_summary)
+# Number of PCs needed to explain at least 80% variance
+which(cumulative_variance >= 0.80)[1]
+```
+We can keep PC1 to PC4 
+
+```{r}
+variance <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+
+pca_variance <- data.frame(
+  PC = factor(
+    paste0("PC", 1:length(variance)),
+    levels = paste0("PC", 1:length(variance))
+  ),
+  Explained = variance * 100
+)
+
+ggplot(pca_variance, aes(x = PC, y = Explained)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 0, color = "black") +
+  labs(
+    title = "PCA Explained Variance",
+    x = "Principal Component",
+    y = "Explained Variance (%)"
+  ) +
+  theme_minimal()
+round(pca_fit$rotation[, 1:4], 3)
+```
