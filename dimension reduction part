@@ -34,11 +34,6 @@ expanded_features <- offense_features %>%
   inner_join(defense_features,
              by = c("season", "team"))
 
-# Add consistency and strength of schedule
-pca_data_12 <- expanded_features %>%
-  left_join(engineered_features,
-            by = c("season", "team"))
-
 # Select exactly 12 features
 pca_feature_names <- c(
   "off_epa", "pass_epa", "rush_epa",
@@ -139,4 +134,100 @@ ggplot(pca_variance, aes(x = PC, y = Explained)) +
   ) +
   theme_minimal()
 round(pca_fit$rotation[, 1:4], 3)
+```
+```{r}
+# Scree Plot
+pca_variance <- data.frame(
+  PC = factor(
+    paste0("PC", 1:12),
+    levels = paste0("PC", 1:12)
+  ),
+  Explained = 100 * pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+)
+
+ggplot(pca_variance, aes(x = PC, y = Explained)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = sprintf("%.1f%%", Explained)),
+            vjust = -0.4, size = 3) +
+  labs(
+    title = "Explained Variance of NFL Principal Components",
+    subtitle = "PCA on 12 standardized team performance features",
+    x = "Principal Component",
+    y = "Explained Variance (%)"
+  ) +
+  theme_minimal()
+```
+```{r}
+# Get PCA scores
+pca_scores <- data.frame(
+  season = pca_data_12$season,
+  team = pca_data_12$team,
+  pca_fit$x[, 1:4]
+)
+
+# Standardize team names in winning records
+win_data <- team_records %>%
+  dplyr::transmute(
+    season,
+    team = fix_team(team),
+    win_pct
+  )
+
+# Join winning percentage
+pca_scores <- pca_scores %>%
+  dplyr::left_join(
+    win_data,
+    by = c("season", "team")
+  )
+
+# PC1 vs PC2
+ggplot(pca_scores, aes(x = PC1, y = PC2)) +
+  geom_point(
+    aes(color = win_pct),
+    size = 2.5,
+    alpha = 0.8
+  ) +
+  scale_color_gradient2(
+    low = "#2166AC",
+    mid = "gray85",
+    high = "#B2182B",
+    midpoint = 0.5,
+    limits = c(0, 1)
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.4) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.4) +
+  labs(
+    title = "NFL Team Performance: PC1 vs PC2",
+    subtitle = "2014–2025 Regular Seasons",
+    x = "PC1 — Offensive Efficiency (38.44%)",
+    y = "PC2 — Defensive Efficiency (26.36%)",
+    color = "Win Percentage"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+ggplot(pca_scores, aes(x = PC3, y = PC4)) +
+  geom_point(
+    aes(color = win_pct),
+    size = 2.5,
+    alpha = 0.8
+  ) +
+  scale_color_gradient2(
+    low = "#2166AC",
+    mid = "gray85",
+    high = "#B2182B",
+    midpoint = 0.5,
+    limits = c(0, 1)
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.4) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.4) +
+  labs(
+    title = "NFL Team Performance: PC3 vs PC4",
+    subtitle = "2014–2025 Regular Seasons",
+    x = "PC3 — Rushing vs Passing (10.39%)",
+    y = "PC4 — Performance Variability (8.25%)",
+    color = "Win Percentage"
+  ) +
+  theme_minimal()
 ```
