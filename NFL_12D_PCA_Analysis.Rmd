@@ -1,0 +1,350 @@
+---
+title: 'NFL Team Performance: Linear Dimensionality Reduction'
+subtitle: Principal Component Analysis of 12 Features (2014–2025)
+date: "2026-11-22"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Overview
+
+Each observation is one NFL team in one completed regular season (2014–2025). We create ten play-by-play efficiency features, add two schedule-based features (standard deviation of game point differentials and strength of schedule), and apply PCA using singular value decomposition (SVD). We choose the smallest number of PCs explaining at least 80% of total standardized feature variance. Win percentage is used only to color exploratory plots; it is **not** an input to PCA.
+
+## Step 0: Packages, team names, and source data
+
+```{r data-setup}
+# Install missing packages once in the RStudio Console, NOT while knitting:
+# install.packages(c("nflreadr", "dplyr", "ggplot2", "knitr", "rmarkdown", "scales"))
+library(nflreadr)
+library(dplyr)
+library(ggplot2)
+
+seasons <- 2014:2025
+
+standardize_team <- function(x) {
+  dplyr::recode(x,
+    "STL" = "LA", "SL" = "LA",
+    "SD" = "LAC", "OAK" = "LV",
+    "BLT" = "BAL", "HST" = "HOU",
+    "ARZ" = "ARI", "CLV" = "CLE"
+  )
+}
+
+# A small cache stores only columns needed by this report.
+# Delete the .rds file to reload data from nflreadr.
+cache_file <- "nfl_pbp_2014_2025_pca_columns.rds"
+if (file.exists(cache_file)) {
+  pbp_full <- readRDS(cache_file)
+} else {
+  pbp_list <- lapply(seasons, function(yr) {
+    nflreadr::load_pbp(yr) %>%
+      dplyr::filter(season_type == "REG",
+                    !is.na(posteam), !is.na(defteam),
+                    rush == 1 | pass == 1) %>%
+      dplyr::transmute(
+        season, posteam = standardize_team(posteam),
+        defteam = standardize_team(defteam),
+        epa, pass, rush, success
+      )
+  })
+  pbp_full <- dplyr::bind_rows(pbp_list)
+  saveRDS(pbp_full, cache_file)
+}
+
+schedule_data <- nflreadr::load_schedules(seasons) %>%
+  dplyr::filter(game_type == "REG",
+                !is.na(home_score), !is.na(away_score)) %>%
+  dplyr::transmute(
+    season, week,
+    home_team = standardize_team(home_team),
+    away_team = standardize_team(away_team),
+    home_score, away_score
+  )
+
+cat("Regular-season play rows:", nrow(pbp_full), "\n")
+cat("Completed regular-season games:", nrow(schedule_data), "\n")
+```
+
+## Step 1: Offensive and defensive features
+
+All EPA features are *mean EPA per qualifying play*, not season totals. Defensive EPA represents EPA **allowed** to opponents, so a smaller value usually means better defense. We calculate success rates as the average of the play-level `success` indicator.
+
+```{r feature-extraction}
+offense_features <- pbp_full %>%
+  dplyr::group_by(season, team = posteam) %>%
+  dplyr::summarise(
+    off_epa = mean(epa, na.rm = TRUE),
+    pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    off_success = mean(success, na.rm = TRUE),
+    pass_success = mean(success[pass == 1], na.rm = TRUE),
+    rush_success = mean(success[rush == 1], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+defense_features <- pbp_full %>%
+  dplyr::group_by(season, team = defteam) %>%
+  dplyr::summarise(
+    def_epa = mean(epa, na.rm = TRUE),
+    def_pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    def_rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    def_success = mean(success, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+expanded_features <- dplyr::inner_join(
+  offense_features, defense_features, by = c("season", "team")
+)
+```
+
+## Step 2: Performance consistency, winning percentage, and SOS
+
+The consistency measure is the standard deviation of game point differentials within a season. Larger SD means more variable game results, **not necessarily a weaker team**. SOS here is the mean *same-season final winning percentage* of the team's opponents, counting repeat opponents once per game. It is a descriptive, retrospective measure rather than an advance-of-season forecast.
+
+```{r schedule-features}
+home_games <- schedule_data %>%
+  dplyr::transmute(season, week,
+                   team = home_team, opponent = away_team,
+                   point_diff = home_score - away_score)
+away_games <- schedule_data %>%
+  dplyr::transmute(season, week,
+                   team = away_team, opponent = home_team,
+                   point_diff = away_score - home_score)
+team_games <- dplyr::bind_rows(home_games, away_games)
+
+consistency_data <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(
+    consistency_sd = sd(point_diff),
+    games_played = dplyr::n(),
+    .groups = "drop"
+  )
+
+team_records <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(
+    wins = sum(point_diff > 0),
+    losses = sum(point_diff < 0),
+    ties = sum(point_diff == 0),
+    games_played = dplyr::n(),
+    win_pct = (wins + 0.5 * ties) / games_played,
+    .groups = "drop"
+  )
+
+opponent_records <- team_records %>%
+  dplyr::select(season, opponent = team,
+                opponent_win_pct = win_pct)
+
+sos_data <- team_games %>%
+  dplyr::left_join(opponent_records, by = c("season", "opponent")) %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(
+    sos = mean(opponent_win_pct, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+engineered_features <- consistency_data %>%
+  dplyr::select(season, team, consistency_sd) %>%
+  dplyr::inner_join(sos_data, by = c("season", "team"))
+```
+
+## Step 3: Assemble and validate the 12-dimensional dataset
+
+```{r assemble-data}
+pca_feature_names <- c(
+  "off_epa", "pass_epa", "rush_epa",
+  "off_success", "pass_success", "rush_success",
+  "def_epa", "def_pass_epa", "def_rush_epa", "def_success",
+  "consistency_sd", "sos"
+)
+
+stopifnot(
+  !anyDuplicated(expanded_features[c("season", "team")]),
+  !anyDuplicated(engineered_features[c("season", "team")])
+)
+
+pca_data_12 <- expanded_features %>%
+  dplyr::left_join(engineered_features, by = c("season", "team"))
+
+cat("Dimensions (team/season + 12 features):\n")
+print(dim(pca_data_12))
+cat("Missing values in each column:\n")
+print(colSums(is.na(pca_data_12)))
+
+stopifnot(
+  nrow(pca_data_12) == 32 * length(seasons),
+  !anyDuplicated(pca_data_12[c("season", "team")]),
+  all(is.finite(as.matrix(pca_data_12[, pca_feature_names])))
+)
+```
+
+## Step 4: PCA using SVD
+
+`prcomp()` centers and scales each feature to unit variance and performs PCA using SVD. Feature scaling prevents differences in measurement units or spread from dominating the PCA solely due to scale.
+
+```{r pca-fit}
+pca12_x <- pca_data_12 %>% dplyr::select(dplyr::all_of(pca_feature_names))
+stopifnot(all(vapply(pca12_x, sd, numeric(1)) > 0))
+
+pca12_fit <- stats::prcomp(pca12_x, center = TRUE, scale. = TRUE)
+summary(pca12_fit)
+```
+
+## Step 5: Explained variance and retained PCs
+
+We retain the smallest number of PCs explaining at least 80% of standardized feature variance. The variance-explained rule describes information retained in the features; it does **not** establish out-of-sample predictive performance.
+
+```{r variance-table}
+pca12_eigenvalues <- pca12_fit$sdev^2
+pca12_share <- pca12_eigenvalues / sum(pca12_eigenvalues)
+pca12_cumulative <- cumsum(pca12_share)
+pca12_k <- which(pca12_cumulative >= 0.80)[1]
+
+pca12_variance <- data.frame(
+  Component = paste0("PC", seq_along(pca12_share)),
+  Eigenvalue = pca12_eigenvalues,
+  Explained_pct = 100 * pca12_share,
+  Cumulative_pct = 100 * pca12_cumulative
+)
+knitr::kable(pca12_variance, digits = 2,
+             caption = "Explained variance by principal component")
+cat("Number of components retained:", pca12_k, "\n")
+```
+
+The first `r pca12_k` PCs explain **`r sprintf("%.2f", 100 * pca12_cumulative[pca12_k])`%** of the total standardized variance, reducing the original `r length(pca_feature_names)` features to `r pca12_k` PC scores.
+
+### Scree plot
+
+```{r scree-plot, fig.width=8, fig.height=4.5}
+pca12_variance$Component <- factor(
+  pca12_variance$Component,
+  levels = pca12_variance$Component
+)
+
+ggplot(pca12_variance,
+       aes(x = Component, y = Explained_pct)) +
+  geom_col(fill = "#236A8B") +
+  geom_text(aes(label = sprintf("%.1f%%", Explained_pct)),
+            vjust = -0.35, size = 3) +
+  expand_limits(y = max(pca12_variance$Explained_pct) * 1.12) +
+  labs(title = "NFL PCA: explained variance",
+       subtitle = "12 standardized performance features, 2014–2025",
+       x = "Principal component", y = "Explained variance (%)") +
+  theme_minimal(base_size = 12)
+```
+
+## Step 6: Rotation coefficients and feature–PC correlations
+
+Rotation coefficients are the weights used in each PC score equation. The heatmap below instead shows *correlations* between original features and the component scores. These are related but are not the same numbers. PC signs are arbitrary; interpret the **relative** signs and sizes of the coefficients.
+
+```{r loadings, fig.width=8, fig.height=6}
+pca12_rotation <- pca12_fit$rotation[, seq_len(pca12_k), drop = FALSE]
+knitr::kable(round(pca12_rotation, 3),
+             caption = "Principal component rotation coefficients")
+
+pca12_cor <- cor(pca12_x,
+                 pca12_fit$x[, seq_len(pca12_k), drop = FALSE])
+pca12_heat <- as.data.frame(as.table(pca12_cor))
+names(pca12_heat) <- c("Feature", "Component", "Correlation")
+
+ggplot(pca12_heat, aes(Component, Feature, fill = Correlation)) +
+  geom_tile(color = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", Correlation)), size = 3) +
+  scale_fill_gradient2(low = "#3985AE", mid = "white", high = "#DB7354",
+                       midpoint = 0, limits = c(-1, 1)) +
+  labs(title = "Feature correlations with principal components",
+       x = "Principal component", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank())
+```
+
+## Step 7: PCA score plots colored by winning percentage
+
+Winning percentage is joined **after fitting PCA**. It is used only for visual interpretation and is not part of the 12 input variables. Each dot is a team-season, not an individual game.
+
+```{r scores}
+pca12_scores <- dplyr::bind_cols(
+  pca_data_12 %>% dplyr::select(season, team),
+  as.data.frame(pca12_fit$x)
+)
+
+stopifnot(!anyDuplicated(team_records[c("season", "team")]))
+pca12_scores <- pca12_scores %>%
+  dplyr::left_join(
+    team_records %>% dplyr::select(season, team, win_pct),
+    by = c("season", "team")
+  )
+stopifnot(nrow(pca12_scores) == nrow(pca_data_12),
+          !anyNA(pca12_scores$win_pct))
+
+pca12_axis_label <- function(i) {
+  sprintf("PC%d (%.1f%%)", i, 100 * pca12_share[i])
+}
+
+pca12_pair_plot <- function(x_pc, y_pc, title) {
+  ggplot(pca12_scores,
+         aes(x = .data[[x_pc]], y = .data[[y_pc]])) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey75") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey75") +
+    geom_point(aes(color = win_pct), size = 2.4, alpha = 0.8) +
+    scale_color_gradient2(
+      low = "#2166AC", mid = "grey85", high = "#B2182B",
+      midpoint = 0.5, limits = c(0, 1),
+      labels = scales::label_percent()
+    ) +
+    labs(title = title, subtitle = "2014–2025 regular seasons",
+         x = pca12_axis_label(as.integer(sub("PC", "", x_pc))),
+         y = pca12_axis_label(as.integer(sub("PC", "", y_pc))),
+         color = "Win percentage") +
+    theme_minimal(base_size = 12)
+}
+```
+
+### PC1 vs. PC2
+
+```{r pc1-pc2, fig.width=8, fig.height=5.5}
+pca12_pair_plot("PC1", "PC2", "NFL team-seasons: PC1 vs. PC2")
+```
+
+### PC3 vs. PC4
+
+```{r pc3-pc4, fig.width=8, fig.height=5.5}
+if (pca12_k >= 4) {
+  print(pca12_pair_plot("PC3", "PC4", "NFL team-seasons: PC3 vs. PC4"))
+} else {
+  cat("Fewer than four PCs met the 80% threshold; PC3 vs. PC4 is omitted.")
+}
+```
+
+## Step 8: Reduced dataset and export
+
+This is the output of linear dimensionality reduction: one row per team-season, containing the selected PC scores and team/season identifiers. For a later *prediction* task, standardization and PCA must instead be refitted on the training period only and applied unchanged to the held-out seasons.
+
+```{r reduced-dataset}
+pca_reduced_data <- pca12_scores %>%
+  dplyr::select(season, team,
+                dplyr::all_of(paste0("PC", seq_len(pca12_k))))
+
+stopifnot(nrow(pca_reduced_data) == 32 * length(seasons),
+          !anyDuplicated(pca_reduced_data[c("season", "team")]))
+
+knitr::kable(head(pca_reduced_data), digits = 3,
+             caption = "First six observations in the PCA-reduced dataset")
+cat("Reduced dataset dimensions:", paste(dim(pca_reduced_data), collapse = " x "), "\n")
+
+write.csv(pca_reduced_data, "nfl_pca_reduced.csv", row.names = FALSE)
+```
+
+## Conclusion
+
+Using PCA with SVD on 12 standardized NFL team-season features, the first `r pca12_k` components explain `r sprintf("%.2f", 100 * pca12_cumulative[pca12_k])`% of the total feature variance. The scree plot and feature–PC correlation heatmap show which directions capture the dominant variation. The PC scatterplots provide a two-dimensional view of team-seasons, with winning percentage shown only as an external reference. PCA retains variance, not necessarily predictive information; the reduced scores' value for forecasting next-season wins should be tested on held-out future seasons.
