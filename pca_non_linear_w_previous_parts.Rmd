@@ -1,0 +1,622 @@
+---
+title: "data preprocessing fix & features engineering"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-11-19"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Initial Data Preprocessing
+
+This Rmarkdown file will be shared for the preprocessing of the data and initial feature engineering.
+
+```{r}
+# Include dependencies (add additional packages as needed)
+library(nflreadr)
+library(nflfastR)
+library(nflplotR)
+library(nflseedR)
+library(tidyverse)
+library(ggplot2)
+library(Rtsne)
+library(dplyr)
+```
+
+## Initial cleaning
+
+```{r}
+# Historical seasons
+seasons <- 2014:2025
+
+# Standardize historical team abbreviations
+standardize_team <- function(x) {
+  dplyr::recode(
+    x,
+    "BLT" = "BAL",
+    "HST" = "HOU",
+    "ARZ" = "ARI",
+    "CLV" = "CLE",
+    "SL"  = "LA",
+    "STL" = "LA",
+    "OAK" = "LV",
+    "SD"  = "LAC",
+    .default = x
+  )
+}
+
+pbp_list <- vector("list", length(seasons))
+combined_list <- vector("list", length(seasons))
+
+for (i in seq_along(seasons)) {
+
+  current_season <- seasons[i]
+
+  # Load regular-season play-by-play data
+  pbp_year <- nflreadr::load_pbp(current_season) %>%
+    dplyr::filter(
+      season_type == "REG",
+      !is.na(posteam),
+      rush == 1 | pass == 1
+    ) %>%
+    dplyr::mutate(
+      posteam = standardize_team(posteam),
+      defteam = standardize_team(defteam)
+    )
+
+  # Offensive EPA per play
+  offense <- pbp_year %>%
+    dplyr::group_by(team = posteam) %>%
+    dplyr::summarise(
+      off_epa = mean(epa, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Defensive EPA per play
+  defense <- pbp_year %>%
+    dplyr::group_by(team = defteam) %>%
+    dplyr::summarise(
+      def_epa = mean(epa, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Combine team-level statistics
+  combined_list[[i]] <- offense %>%
+    dplyr::inner_join(defense, by = "team") %>%
+    dplyr::mutate(season = current_season)
+
+  pbp_list[[i]] <- pbp_year
+}
+
+# Combine all seasons
+pbp <- dplyr::bind_rows(pbp_list)
+
+combined <- dplyr::bind_rows(combined_list) %>%
+  dplyr::select(season, team, off_epa, def_epa)
+
+# Verify the result
+dim(combined)
+head(combined)
+table(combined$season)
+```
+
+
+## Visualization
+
+```{r}
+# Example code provided from nflplotR documentation
+pbp_2023 <- nflreadr::load_pbp(2023) |>
+  dplyr::filter(
+    season_type == "REG",
+    !is.na(posteam),
+    rush == 1 | pass == 1
+  )
+
+offense <- pbp |>
+  dplyr::group_by(team = posteam) |>
+  dplyr::summarise(off_epa = mean(epa, na.rm = TRUE))
+
+defense <- pbp |>
+  dplyr::group_by(team = defteam) |>
+  dplyr::summarise(def_epa = mean(epa, na.rm = TRUE))
+
+combined_2023 <- offense |>
+  dplyr::inner_join(defense, by = "team")
+
+qbs <- pbp |>
+  dplyr::filter(pass == 1 | rush == 1) |>
+  dplyr::filter(down %in% 1:4) |>
+  dplyr::group_by(id) |>
+  dplyr::summarise(
+    name = dplyr::first(name),
+    team = dplyr::last(posteam),
+    plays = dplyr::n(),
+    qb_epa = mean(qb_epa, na.ram = TRUE)
+  ) |>
+  dplyr::filter(plays > 200) |>
+  dplyr::slice_max(qb_epa, n = 10)
+
+ggplot2::ggplot(combined, aes(x = off_epa, y = def_epa)) +
+  ggplot2::geom_abline(slope = -1.5, intercept = seq(0.4, -0.3, -0.1), alpha = .2) +
+  nflplotR::geom_mean_lines(aes(x0 = off_epa , y0 = def_epa)) +
+  nflplotR::geom_nfl_logos(aes(team_abbr = team), width = 0.065, alpha = 0.7) +
+  ggplot2::labs(
+    x = "Offense EPA/play",
+    y = "Defense EPA/play",
+    caption = "Data: @nflfastR",
+    title = "2023 NFL Offensive and Defensive EPA per Play"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    plot.title.position = "plot",
+    plot.background = ggplot2::element_rect(fill = "#F0F0F0")
+  ) +
+  ggplot2::scale_y_reverse()
+```
+
+# Feature Engineering 
+
+## Step 1: Measure Performance Consistency
+```{r}
+# Load historical regular-season schedules
+schedule_data <- nflreadr::load_schedules(2014:2025) %>%
+  dplyr::filter(game_type == "REG") %>%
+  dplyr::select(season, week, home_team, away_team,home_score, away_score)
+
+# Check dimensions and missing values
+dim(schedule_data)
+colSums(is.na(schedule_data))
+```
+
+## Step 2: Create team-level game observations
+```{r}
+# Home team perspective
+home_games <- schedule_data %>%
+  dplyr::transmute(season,week,team = home_team,opponent = away_team,
+    point_diff = home_score - away_score)
+
+# Away team perspective
+away_games <- schedule_data %>%
+  dplyr::transmute(season,week,team = away_team,opponent = home_team,
+    point_diff = away_score - home_score)
+
+# Combine home and away observations
+team_games <- dplyr::bind_rows(home_games,away_games)
+
+dim(team_games)
+head(team_games)
+```
+
+## Step 3: Calculate team performance consistency
+```{r}
+consistency_data <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(consistency_sd = sd(point_diff, na.rm = TRUE),
+    games_played = dplyr::n(),.groups = "drop")
+
+dim(consistency_data)
+head(consistency_data)
+
+# Check games played per team-season
+table(consistency_data$games_played)
+```
+
+
+## Step 4: Calculate historical team winning percentages
+```{r}
+team_records <- team_games %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(wins = sum(point_diff > 0),losses = sum(point_diff < 0),
+    ties = sum(point_diff == 0),games_played = dplyr::n(),
+    win_pct = (wins + 0.5 * ties) / games_played,.groups = "drop")
+
+dim(team_records)
+head(team_records)
+summary(team_records$win_pct)
+```
+
+## Step 5: Match each game with the opponent's win percentage
+```{r}
+opponent_records <- team_records %>%
+  dplyr::select(season,opponent = team,opponent_win_pct = win_pct)
+
+team_games_sos <- team_games %>%
+  dplyr::left_join(opponent_records,by = c("season", "opponent"))
+
+dim(team_games_sos)
+head(team_games_sos)
+
+# Check for missing opponent winning percentages
+sum(is.na(team_games_sos$opponent_win_pct))
+```
+
+## Step 6: Calculate Strength of Schedule (SOS)
+```{r}
+sos_data <- team_games_sos %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(sos = mean(opponent_win_pct),.groups = "drop")
+
+dim(sos_data)
+head(sos_data)
+summary(sos_data$sos)
+```
+
+## Step 7: Combine engineered features
+```{r}
+engineered_features <- consistency_data %>%
+  dplyr::select(season, team, consistency_sd) %>%
+  dplyr::inner_join(sos_data,by = c("season", "team"))
+
+# Check the combined feature dataset
+dim(engineered_features)
+head(engineered_features)
+
+# Check for missing values
+colSums(is.na(engineered_features))
+
+# Check for duplicate team-season observations
+engineered_features %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+```
+## Combine engineered features
+```{r}
+# Planned integration (next step)
+model_data <- combined %>%
+  dplyr::left_join(engineered_features,by = c("season", "team"))
+
+dim(model_data)
+head(model_data)
+```
+
+## Data integrity check 
+```{r}
+# Check missing values in the integrated dataset
+colSums(is.na(model_data))
+
+# Check for duplicate team-season combinations
+model_data %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+
+# Confirm observations per season
+table(model_data$season)
+```
+
+## Step 8: Standardize historical team abbreviations
+```{r}
+engineered_features <- engineered_features %>%
+  dplyr::mutate(team = standardize_team(team))
+
+# Rebuild the integrated dataset
+model_data <- combined %>%
+  dplyr::left_join(engineered_features,by = c("season", "team"))
+
+dim(model_data)
+colSums(is.na(model_data))
+
+# Check for duplicate team-season observations
+model_data %>%
+  dplyr::count(season, team) %>%
+  dplyr::filter(n > 1)
+```
+
+## Linear Dimensionality Reduction
+
+Each row is one NFL team in one regular season. PCA uses four standardized
+features: offensive EPA per play, defensive EPA allowed per play, the SD of
+game point differentials, and strength of schedule. Lower defensive EPA
+means better defense. A higher point differential SD means less consistency.
+
+```{r pca-fit}
+pca_features <- c("off_epa", "def_epa", "consistency_sd", "sos")
+pca_values <- as.matrix(model_data[, pca_features])
+
+# is.finite excludes missing and infinite values.
+pca_complete <- rowSums(!is.finite(pca_values)) == 0
+pca_input <- model_data[pca_complete, ]
+pca_x <- pca_values[pca_complete, , drop = FALSE]
+stopifnot(
+  "PCA needs one row per team-season" = !anyDuplicated(pca_input[c("season", "team")]),
+  "PCA features must vary across rows" = all(apply(pca_x, 2, sd) > 0)
+)
+
+# prcomp uses SVD. Scaling gives each feature the same starting variance.
+pca_fit <- prcomp(pca_x, center = TRUE, scale. = TRUE)
+pca_eigenvalues <- pca_fit$sdev^2
+pca_share <- pca_eigenvalues / sum(pca_eigenvalues)
+pca_cumulative <- cumsum(pca_share)
+pca_variance <- data.frame(
+  Component = colnames(pca_fit$x),
+  Eigenvalue = pca_eigenvalues,
+  Explained_pct = 100 * pca_share,
+  Cumulative_pct = 100 * pca_cumulative,
+  Kaiser = pca_eigenvalues > 1
+)
+knitr::kable(pca_variance, digits = 2, caption = "Variance explained by each PC")
+
+pca_targets <- c(0.70, 0.80, 0.90)
+# Find the first component count that reaches each target.
+pca_counts <- sapply(pca_targets, function(target) which(pca_cumulative >= target)[1])
+knitr::kable(data.frame(Target_pct = 100 * pca_targets, PCs_needed = pca_counts))
+```
+
+```{r pca-scree, fig.width=6.5, fig.height=3.6}
+ggplot(pca_variance, aes(Component, Eigenvalue, group = 1)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey45") +
+  geom_line(colour = "#236A8B", linewidth = 0.7) +
+  geom_point(colour = "#236A8B", size = 3) +
+  expand_limits(y = 0) +
+  labs(title = "PCA scree plot", x = NULL, y = "Eigenvalue",
+       subtitle = "Dashed line marks the Kaiser threshold of 1") +
+  theme_minimal(base_size = 12)
+```
+
+PCA uses `r nrow(pca_input)` team-seasons and excludes
+`r sum(!pca_complete)` rows with missing or nonfinite feature values. The
+first two PCs explain `r round(100 * pca_cumulative[2], 1)`% of the total
+variance, and the first three explain `r round(100 * pca_cumulative[3], 1)`%.
+The Kaiser rule suggests two PCs, with eigenvalues of 1.49 and 1.06. With
+standardized features, an eigenvalue above one means a PC explains more
+variance than one original feature. The scree plot drops most from PC1 to
+PC2, but it has no sharp elbow or flat tail. PC3 alone explains 22.1%, so
+the reduced dataset keeps three PCs to meet the 80% target. The two-PC
+plot gives a readable overview, while the three-PC dataset gives modest
+compression from the original four features.
+
+```{r pca-loadings, fig.width=7, fig.height=3.9}
+# Correlations show how strongly each feature aligns with each PC.
+pca_loadings <- cor(pca_x, pca_fit$x)
+pca_loading_plot <- as.data.frame(as.table(pca_loadings))
+names(pca_loading_plot) <- c("Feature", "Component", "Correlation")
+
+ggplot(pca_loading_plot, aes(Component, Feature, fill = Correlation)) +
+  geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", Correlation)), size = 4) +
+  scale_fill_gradient2(low = "#3985AE", mid = "white", high = "#DB7354",
+                       midpoint = 0, limits = c(-1, 1)) +
+  scale_y_discrete(labels = c(off_epa = "Offensive EPA", def_epa = "Defensive EPA allowed",
+                             consistency_sd = "Point differential SD", sos = "Strength of schedule")) +
+  labs(title = "Feature correlations with each PC", x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank())
+```
+
+Values near \(-1\) or \(+1\) show a strong relationship with a component.
+Values near zero show a weak linear relationship. The signs depend on the
+direction chosen for each axis, so interpret which features move together
+or in opposite directions within a PC. PC1 contrasts stronger EPA
+performance (higher offensive EPA and lower defensive EPA allowed) with
+tougher schedules. Strength of schedule has the largest absolute loading
+on PC1 (0.83). Point differential SD has the largest absolute loading on
+PC2 (0.74), so consistency helps distinguish team-seasons along that axis.
+It also loads on PC3 (0.62), along with defensive EPA allowed (0.57), so
+the features do not separate cleanly into one component each.
+
+```{r pca-scores, fig.width=7, fig.height=5.2}
+# Join win percentage after PCA. It is used only to colour the plot.
+pca_win_pct <- team_records %>%
+  dplyr::transmute(season, team = standardize_team(team), win_pct)
+stopifnot(!anyDuplicated(pca_win_pct[c("season", "team")]))
+
+pca_scores <- dplyr::bind_cols(pca_input[c("season", "team")], as.data.frame(pca_fit$x)) %>%
+  dplyr::left_join(pca_win_pct, by = c("season", "team"))
+pca_reduced_data <- pca_scores[, c("season", "team", colnames(pca_fit$x)[1:pca_counts[2]])]
+head(pca_reduced_data)
+
+# Keep the same win percentage colours across the PCA plots.
+pca_win_colours <- c("#1D4F91", "#E3E4E8", "#B34108")
+pca_point_outline <- "#29313A"
+pca_missing_colour <- "#78828C"
+pca_win_breaks <- seq(0, 1, by = 0.25)
+pca_percent_labels <- scales::label_percent()
+pca_axis_text <- setNames(
+  sprintf("%s (%.1f%%)", pca_variance$Component, pca_variance$Explained_pct),
+  pca_variance$Component
+)
+
+# .data[[x_pc]] selects the score column named by x_pc.
+pca_pair_plot <- function(x_pc, y_pc, title = paste(x_pc, "vs.", y_pc)) {
+  ggplot(pca_scores, aes(x = .data[[x_pc]], y = .data[[y_pc]])) +
+    geom_hline(yintercept = 0, colour = "grey85") +
+    geom_vline(xintercept = 0, colour = "grey85") +
+    geom_point(aes(fill = win_pct), shape = 21, colour = pca_point_outline,
+               size = 2.2, stroke = 0.25) +
+    scale_fill_gradient2(low = pca_win_colours[1], mid = pca_win_colours[2],
+                         high = pca_win_colours[3], midpoint = 0.5,
+                         limits = c(0, 1), breaks = pca_win_breaks,
+                         labels = pca_percent_labels, na.value = pca_missing_colour) +
+    scale_x_continuous(expand = expansion(mult = 0.13)) +
+    labs(title = title, fill = "Win percentage",
+         x = pca_axis_text[[x_pc]], y = pca_axis_text[[y_pc]]) +
+    theme_minimal(base_size = 12)
+}
+
+# Label the three points farthest from the centre in this two-PC view.
+pca_labelled <- pca_scores %>%
+  dplyr::slice_max(PC1^2 + PC2^2, n = 3, with_ties = FALSE)
+pca_pair_plot("PC1", "PC2", "NFL team-seasons in PCA space") +
+  geom_text(data = pca_labelled, aes(label = paste(team, season)),
+            nudge_y = 0.18, size = 3.1)
+```
+
+Blue marks win percentages below 50%, gray marks 50%, and orange marks
+percentages above 50%. Win percentage shows a clear gradient along PC1.
+Lower-win team-seasons concentrate toward one end and higher-win
+team-seasons toward the other,
+with an absolute correlation of 0.80 between PC1 and win percentage. There
+is still overlap in the middle of the plot, and PC2 shows a much weaker
+win gradient. The three labels mark the team-seasons farthest from the
+center in this view. They are useful starting points for a closer look at
+unusual combinations of features.
+
+### PC2 vs. PC3
+
+```{r pca-pc2-pc3, fig.width=7, fig.height=5.2}
+pca_pair_plot("PC2", "PC3")
+```
+
+Win percentages overlap throughout the PC2–PC3 plot, suggesting that these components do little to separate higher-win from lower-win teams.
+
+### Principal component score equations
+
+Let \(z_1,\ldots,z_4\) be the
+standardized values of offensive EPA, defensive EPA allowed, point
+differential SD, and strength of schedule, in that order. For feature
+\(j\), \(z_j=(x_j-\bar{x}_j)/s_j\). The score formulas use the weights
+in `pca_fit$rotation`.
+
+```{r pca-score-equations, echo=FALSE}
+pca_equation <- function(pc) {
+  weights <- pca_fit$rotation[, pc]
+  terms <- sprintf("%+.3f z_{%d}", weights, seq_along(weights))
+  sub("^\\+", "", paste(terms, collapse = " "))
+}
+```
+
+\[
+\begin{aligned}
+\mathrm{PC}_1 &\approx `r pca_equation(1)` \\
+\mathrm{PC}_2 &\approx `r pca_equation(2)` \\
+\mathrm{PC}_3 &\approx `r pca_equation(3)`
+\end{aligned}
+\]
+
+## Nonlinear Dimensionality Reduction
+
+Both methods reduce the same four standardized features used for PCA to
+two dimensions. Win percentage is only used to colour the points. Each
+point still represents one team-season.
+
+```{r nonlinear-setup}
+nonlinear_x <- scale(pca_x, center = pca_fit$center, scale = pca_fit$scale)
+
+embedding_points <- function(embedding) {
+  # Center and resize each view by one factor so angles and shapes stay intact.
+  centered <- scale(embedding, center = TRUE, scale = FALSE)
+  shown <- centered / max(abs(centered))
+  data.frame(Dim1 = shown[, 1], Dim2 = shown[, 2], win_pct = pca_scores$win_pct)
+}
+
+embedding_plot <- function(points, title, subtitle = NULL) {
+  ggplot(points, aes(Dim1, Dim2, fill = win_pct)) +
+    geom_point(shape = 21, size = 1.55, stroke = 0.21, colour = pca_point_outline) +
+    scale_fill_gradient2(low = pca_win_colours[1], mid = pca_win_colours[2],
+                         high = pca_win_colours[3], midpoint = 0.5,
+                         limits = c(0, 1), breaks = pca_win_breaks,
+                         labels = pca_percent_labels, na.value = pca_missing_colour) +
+    coord_equal(xlim = c(-1.06, 1.06), ylim = c(-1.06, 1.06), expand = FALSE) +
+    labs(title = title, subtitle = subtitle, fill = "Win percentage", x = NULL, y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text = element_blank(), panel.grid = element_blank(),
+          panel.border = element_rect(colour = "grey82", fill = NA),
+          legend.position = "bottom")
+}
+```
+
+### Selected t-SNE and UMAP settings
+
+Perplexity sets the scale of the neighbourhoods t-SNE tries to preserve.
+UMAP's `n_neighbors` sets the neighbourhood size, while `min_dist`
+controls how tightly points can pack together. See the
+[Rtsne documentation](https://github.com/jkrijthe/Rtsne/blob/master/R/Rtsne.R)
+and the [uwot documentation](https://jlmelville.github.io/uwot/reference/umap.html).
+
+```{r selected-nonlinear-fits}
+tsne_perplexity <- 24
+umap_neighbors <- 8
+umap_min_dist <- 0.10
+tsne_setting <- sprintf("Perplexity %d", tsne_perplexity)
+umap_setting <- sprintf("%d neighbors, min. distance %s", umap_neighbors,
+                        format(umap_min_dist, nsmall = 2))
+
+set.seed(4210)
+selected_tsne <- Rtsne::Rtsne(
+  nonlinear_x, dims = 2, perplexity = tsne_perplexity, pca = FALSE,
+  normalize = FALSE, max_iter = 1000, num_threads = 1
+)$Y
+
+set.seed(4210)
+selected_umap <- uwot::umap(
+  nonlinear_x, n_components = 2, metric = "euclidean",
+  n_neighbors = umap_neighbors, min_dist = umap_min_dist, nn_method = "fnn",
+  n_epochs = 500, n_threads = 1, n_sgd_threads = 1, verbose = FALSE
+)
+```
+
+### Comparing neighbourhoods
+
+An embedding can rotate or change scale between runs. Compare which
+team-seasons remain near each other. To quantify that, the table reports
+the average share of each point's ten nearest neighbours in the original
+data that are still among its ten nearest neighbours in the 2D view.
+
+```{r nonlinear-comparison}
+nearest_ten <- function(values) {
+  distances <- as.matrix(dist(values))
+  diag(distances) <- Inf # Exclude the point itself.
+  vapply(seq_len(nrow(distances)), function(i) order(distances[i, ])[1:10], integer(10))
+}
+
+original_neighbors <- nearest_ten(nonlinear_x)
+neighbor_retention <- function(embedding) {
+  embedded_neighbors <- nearest_ten(embedding)
+  shared <- vapply(seq_len(ncol(original_neighbors)), function(i) {
+    mean(original_neighbors[, i] %in% embedded_neighbors[, i])
+  }, numeric(1))
+  100 * mean(shared)
+}
+
+tsne_retention <- neighbor_retention(selected_tsne)
+umap_retention <- neighbor_retention(selected_umap)
+nonlinear_comparison <- data.frame(
+  Method = c("PCA", "t-SNE", "UMAP"),
+  Setting = c("PC1 and PC2", tsne_setting, umap_setting),
+  Retained_pct = c(neighbor_retention(pca_fit$x[, 1:2]), tsne_retention, umap_retention)
+)
+knitr::kable(nonlinear_comparison, digits = 2,
+             col.names = c("Method", "Setting", "Nearest neighbors retained (%)"))
+```
+
+Both nonlinear plots preserve more of the ten nearest neighbours than
+PC1 and PC2 on these data. The selected t-SNE plot retains slightly more
+than the selected UMAP plot.
+
+### Selected t-SNE and UMAP plots
+
+```{r selected-tsne-plot, fig.width=6, fig.height=5.5}
+embedding_plot(
+  embedding_points(selected_tsne), "Selected t-SNE embedding",
+  sprintf("%s | %.2f%% of nearest neighbors retained", tsne_setting, tsne_retention)
+)
+```
+
+```{r selected-umap-plot, fig.width=6, fig.height=5.5}
+embedding_plot(
+  embedding_points(selected_umap), "Selected UMAP embedding",
+  sprintf("%s | %.2f%% retained", umap_setting, umap_retention)
+)
+```
+
+Each dot represents one NFL team in one season. The methods position
+the dots using offensive EPA, defensive EPA allowed, consistency, and
+strength of schedule. Nearby dots generally represent team-seasons with
+similar combinations of those four features. The two coordinates work
+together to show proximity, so focus on which dots sit near each other.
+
+Win percentage for that same season is added as color. The **color
+gradient** is the gradual change from blue for win percentages below
+50%, through gray at 50%, to orange for percentages above 50%. Darker
+shades mark values farther from 50%.
+
+color gradient: A color gradient is a gradual change in color. Here, blue means below 50% wins, gray means 50%, and orange means above 50%. Darker shades mean farther from 50%.
+
+In the t-SNE plot shown here, orange dots tend to sit on the left and
+blue dots on the right, with mixed colors in the middle. This shows that
+team-seasons with higher and lower win percentages tended to have
+different statistical profiles, with overlap. UMAP shows a similar color
+pattern and arranges some nearby team-seasons into tighter chains.
