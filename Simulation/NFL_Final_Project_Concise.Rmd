@@ -1,0 +1,2154 @@
+---
+title: "NFL Team Performance and Championship Simulation"
+subtitle: "PCA, t-SNE, dynamic Elo, quarterback features and Monte Carlo simulation"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    number_sections: true
+geometry: margin=0.9in
+---
+
+# Overview
+
+We combine nflverse and Liam's historical game data for 2015-2025, compare 12- and 18-feature PCA with t-SNE, and evaluate game forecasts using rolling-origin validation. We then simulate the 2026 regular season, playoffs and Super Bowl using dynamic team strength, with and without preseason quarterback (QB) information. Weekly forecasts and preseason simulations use different information cutoffs.
+
+Place `NFL_2015_2025_team_season_features.csv` and `NFL_2015_2025.csv` in the Rmd folder. The code downloads and caches nflverse data. If necessary, install `nflreadr`, `dplyr`, `ggplot2`, `knitr`, `rmarkdown`, `scales`, `Rtsne` and `patchwork` in the Console. The main code is shown; set `show_helpers <- TRUE` below to display all supporting functions.
+
+# Data cleaning and feature engineering
+
+## Data sources and team identifiers
+
+Keep completed regular-season games and qualifying pass or rush plays. Standardize franchise IDs across seasons.
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(message = FALSE)
+show_helpers <- FALSE # TRUE displays the longer support functions
+
+library(nflreadr)
+library(dplyr)
+library(ggplot2)
+
+seasons <- 2015:2025
+
+standardize_team <- function(x) {
+  dplyr::recode(as.character(x),
+    "STL" = "LA", "SL" = "LA", "LAR" = "LA",
+    "SD" = "LAC", "SDG" = "LAC", "OAK" = "LV",
+    "BLT" = "BAL", "HST" = "HOU", "ARZ" = "ARI",
+    "CLV" = "CLE", "JAC" = "JAX", "WSH" = "WAS",
+    .default = as.character(x))
+}
+
+# Reuse the original report's cache if available.
+old_cache <- "nfl_pbp_2014_2025_pca_columns.rds"
+cache_file <- "nfl_pbp_2015_2025_pca_columns.rds"
+required_pbp <- c("season", "posteam", "defteam", "epa", "pass", "rush", "success")
+
+read_valid_cache <- function(path) {
+  if (!file.exists(path)) return(NULL)
+  x <- readRDS(path)
+  if (!all(required_pbp %in% names(x)) ||
+      !all(seasons %in% x$season)) return(NULL)
+  x %>% filter(season %in% seasons) %>%
+    transmute(season, posteam = standardize_team(posteam),
+              defteam = standardize_team(defteam),
+              epa, pass, rush, success)
+}
+
+pbp_full <- read_valid_cache(cache_file)
+if (is.null(pbp_full)) pbp_full <- read_valid_cache(old_cache)
+if (is.null(pbp_full)) {
+  pbp_full <- bind_rows(lapply(seasons, function(yr) {
+    nflreadr::load_pbp(yr) %>%
+      filter(season_type == "REG", !is.na(posteam), !is.na(defteam),
+             rush == 1 | pass == 1) %>%
+      transmute(season, posteam = standardize_team(posteam),
+                defteam = standardize_team(defteam),
+                epa, pass, rush, success)
+  }))
+  saveRDS(pbp_full, cache_file)
+}
+
+schedule_data <- nflreadr::load_schedules(seasons) %>%
+  filter(game_type == "REG", !is.na(home_score), !is.na(away_score)) %>%
+  transmute(season, week, home_team = standardize_team(home_team),
+            away_team = standardize_team(away_team), home_score, away_score)
+
+cat("Regular-season play rows:", nrow(pbp_full), "\n")
+cat("Completed regular-season games:", nrow(schedule_data), "\n")
+```
+
+## Team-season features
+
+Calculate offensive and defensive EPA and success rates, consistency (SD of game margins), and strength of schedule (mean opponents' final win percentage). Ties count as half a win. Winning percentage is not a PCA input; lagged win rates are used separately in prediction.
+
+```{r original-efficiency}
+offense_features <- pbp_full %>%
+  group_by(season, team = posteam) %>%
+  summarise(
+    off_epa = mean(epa, na.rm = TRUE),
+    pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    off_success = mean(success, na.rm = TRUE),
+    pass_success = mean(success[pass == 1], na.rm = TRUE),
+    rush_success = mean(success[rush == 1], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+defense_features <- pbp_full %>%
+  group_by(season, team = defteam) %>%
+  summarise(
+    def_epa = mean(epa, na.rm = TRUE),
+    def_pass_epa = mean(epa[pass == 1], na.rm = TRUE),
+    def_rush_epa = mean(epa[rush == 1], na.rm = TRUE),
+    def_success = mean(success, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+expanded_features <- inner_join(offense_features, defense_features,
+                                by = c("season", "team"))
+```
+
+```{r original-schedule, echo=show_helpers}
+home_games <- schedule_data %>%
+  transmute(season, week, team = home_team, opponent = away_team,
+            point_diff = home_score - away_score,
+            score_for = home_score, score_against = away_score)
+away_games <- schedule_data %>%
+  transmute(season, week, team = away_team, opponent = home_team,
+            point_diff = away_score - home_score,
+            score_for = away_score, score_against = home_score)
+team_games <- bind_rows(home_games, away_games)
+
+consistency_data <- team_games %>%
+  group_by(season, team) %>%
+  summarise(consistency_sd = sd(point_diff), .groups = "drop")
+
+team_records <- team_games %>%
+  group_by(season, team) %>%
+  summarise(wins = sum(point_diff > 0), losses = sum(point_diff < 0),
+            ties = sum(point_diff == 0), games_played = n(),
+            win_pct = (wins + 0.5 * ties) / games_played,
+            schedule_points_for = mean(score_for),
+            schedule_points_against = mean(score_against),
+            .groups = "drop")
+
+opponent_records <- team_records %>%
+  select(season, opponent = team, opponent_win_pct = win_pct)
+
+sos_data <- team_games %>%
+  left_join(opponent_records, by = c("season", "opponent")) %>%
+  group_by(season, team) %>%
+  summarise(sos = mean(opponent_win_pct, na.rm = TRUE), .groups = "drop")
+
+engineered_features <- inner_join(consistency_data, sos_data,
+                                   by = c("season", "team"))
+```
+
+```{r original-data}
+features_12 <- c(
+  "off_epa", "pass_epa", "rush_epa", "off_success", "pass_success",
+  "rush_success", "def_epa", "def_pass_epa", "def_rush_epa", "def_success",
+  "consistency_sd", "sos"
+)
+
+assert_unique <- function(x) {
+  stopifnot(!anyNA(x[c("season", "team")]),
+            !anyDuplicated(x[c("season", "team")]))
+}
+assert_unique(expanded_features)
+assert_unique(engineered_features)
+assert_unique(team_records)
+
+pca_data_12 <- expanded_features %>%
+  left_join(engineered_features, by = c("season", "team")) %>%
+  arrange(season, team)
+
+stopifnot(nrow(pca_data_12) == 32 * length(seasons),
+          all(is.finite(as.matrix(pca_data_12[, features_12]))))
+assert_unique(pca_data_12)
+```
+
+## Merge the two sources
+
+Liam's six additional features are per-game points, yards and turnovers. Turnover margin is opponent turnovers minus own turnovers. Match by season and team, validate game counts and scoring totals, and retain all 352 team-seasons without imputing missing games.
+
+```{r liam-data}
+liam_path <- "NFL_2015_2025_team_season_features.csv"
+if (!file.exists(liam_path)) {
+  stop("Put NFL_2015_2025_team_season_features.csv in the Rmd folder.")
+}
+
+features_new <- c("points_for", "points_against", "yards_for",
+                  "yards_against", "turnovers", "turnover_margin")
+
+liam_features <- read.csv(liam_path, stringsAsFactors = FALSE) %>%
+  mutate(season = as.integer(season), team = standardize_team(team)) %>%
+  filter(season %in% seasons) %>%
+  select(season, team, n_games, all_of(features_new))
+
+assert_unique(liam_features)
+stopifnot(nrow(liam_features) == 32 * length(seasons),
+          all(is.finite(as.matrix(liam_features[, c("n_games", features_new)]))))
+```
+
+```{r merge-data}
+keys <- c("season", "team")
+unmatched_original <- anti_join(pca_data_12, liam_features, by = keys)
+unmatched_liam <- anti_join(liam_features, pca_data_12, by = keys)
+stopifnot(nrow(unmatched_original) == 0, nrow(unmatched_liam) == 0)
+
+source_check <- liam_features %>%
+  left_join(team_records, by = keys)
+
+mismatches <- source_check %>%
+  filter(is.na(games_played) | n_games != games_played |
+         abs(points_for - schedule_points_for) > 1e-6 |
+         abs(points_against - schedule_points_against) > 1e-6)
+
+if (nrow(mismatches) > 0) {
+  print(mismatches %>% select(season, team, n_games, games_played,
+                            points_for, schedule_points_for,
+                            points_against, schedule_points_against))
+  stop("The two data sources disagree. Inspect the team-seasons above before merging.")
+}
+
+features_18 <- c(features_12, features_new)
+pca_data_18 <- pca_data_12 %>%
+  left_join(liam_features %>% select(-n_games), by = keys) %>%
+  select(season, team, all_of(features_18)) %>%
+  arrange(season, team)
+
+assert_unique(pca_data_18)
+stopifnot(nrow(pca_data_18) == 352, ncol(pca_data_18) == 20,
+          all(is.finite(as.matrix(pca_data_18[, features_18]))))
+
+
+write.csv(pca_data_18, "NFL_2015_2025_18_features.csv", row.names = FALSE)
+write.csv(team_records %>% select(season, team, wins, losses, ties,
+                                  games_played, win_pct),
+          "NFL_2015_2025_team_records.csv", row.names = FALSE)
+```
+
+```{r data-summary, echo=FALSE}
+knitr::kable(data.frame(
+  Measure = c("Team-seasons", "Features", "Missing values", "Regular-season games"),
+  Value = c(nrow(pca_data_18), length(features_18),
+            sum(is.na(pca_data_18)), nrow(schedule_data))
+), caption = "Combined dataset")
+```
+
+# PCA and t-SNE
+
+Standardize the features and use SVD-based PCA, retaining enough components to explain at least 80% of variance. Both PCA fits use identical team-seasons.
+
+```{r pca-fit}
+x12 <- pca_data_18 %>% select(all_of(features_12))
+x18 <- pca_data_18 %>% select(all_of(features_18))
+stopifnot(all(vapply(x18, sd, numeric(1)) > 0))
+
+fit12 <- prcomp(x12, center = TRUE, scale. = TRUE)
+fit18 <- prcomp(x18, center = TRUE, scale. = TRUE)
+
+variance_table <- function(fit) {
+  eigenvalues <- fit$sdev^2
+  share <- eigenvalues / sum(eigenvalues)
+  data.frame(Component = seq_along(share), Eigenvalue = eigenvalues,
+             Explained_pct = 100 * share, Cumulative_pct = 100 * cumsum(share))
+}
+var12 <- variance_table(fit12)
+var18 <- variance_table(fit18)
+k12 <- which(var12$Cumulative_pct >= 80)[1]
+k18 <- which(var18$Cumulative_pct >= 80)[1]
+
+comparison <- data.frame(
+  Model = c("Original 12 features", "Expanded 18 features"),
+  Team_seasons = nrow(pca_data_18),
+  Retained_PCs = c(k12, k18),
+  Retained_variance_pct = c(var12$Cumulative_pct[k12], var18$Cumulative_pct[k18])
+)
+knitr::kable(comparison, digits = 2, caption = "Same-period PCA comparison")
+```
+
+```{r correlations, fig.width=9, fig.height=8, echo=show_helpers}
+corr18 <- as.data.frame(as.table(cor(x18)))
+names(corr18) <- c("Feature1", "Feature2", "Correlation")
+ggplot(corr18, aes(Feature1, Feature2, fill = Correlation)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "#3985AE", mid = "white", high = "#DB7354",
+                       midpoint = 0, limits = c(-1, 1)) +
+  coord_equal() +
+  labs(title = "Correlation matrix: 18 standardized performance features",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+```{r cumulative, fig.width=8, fig.height=5, echo=show_helpers}
+plot_variance <- bind_rows(mutate(var12, Model = "12 features"),
+                           mutate(var18, Model = "18 features"))
+ggplot(plot_variance, aes(Component, Cumulative_pct, color = Model)) +
+  geom_hline(yintercept = 80, linetype = "dashed", color = "grey50") +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = 1:18) +
+  labs(title = "Cumulative explained variance", x = "Number of PCs",
+       y = "Cumulative variance (%)") + theme_minimal()
+```
+
+## Interpret the retained components
+
+Feature-PC correlations describe the components. Winning percentage is used only to color the score plots.
+
+```{r loadings, fig.width=8, fig.height=7, echo=show_helpers}
+rotation18 <- fit18$rotation[, seq_len(k18), drop = FALSE]
+
+pc_cor <- cor(x18, fit18$x[, seq_len(k18), drop = FALSE])
+heat <- as.data.frame(as.table(pc_cor))
+names(heat) <- c("Feature", "Component", "Correlation")
+ggplot(heat, aes(Component, Feature, fill = Correlation)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Correlation)), size = 3) +
+  scale_fill_gradient2(low = "#3985AE", mid = "white", high = "#DB7354",
+                       midpoint = 0, limits = c(-1, 1)) +
+  labs(title = "Feature correlations with retained PCs", x = NULL, y = NULL) +
+  theme_minimal() + theme(panel.grid = element_blank())
+```
+
+```{r score-plots}
+pca18_scores <- bind_cols(pca_data_18 %>% select(season, team),
+                          as.data.frame(fit18$x)) %>%
+  left_join(team_records %>% select(season, team, win_pct), by = keys)
+stopifnot(!anyNA(pca18_scores$win_pct), nrow(pca18_scores) == nrow(pca_data_18))
+
+axis_label <- function(i) sprintf("PC%d (%.1f%%)", i, var18$Explained_pct[i])
+```
+
+```{r reduced-export}
+pca_reduced_data <- pca18_scores %>%
+  select(season, team, all_of(paste0("PC", seq_len(k18))))
+assert_unique(pca_reduced_data)
+write.csv(pca_reduced_data, "NFL_2015_2025_18D_PCA_reduced.csv", row.names = FALSE)
+```
+
+## Nonlinear dimensionality reduction
+
+t-SNE uses the same standardized 18 features. Compare its two-dimensional embedding with PC1 and PC2. Neither descriptive plot is a forecast; t-SNE is not used for out-of-sample prediction.
+
+```{r tsne}
+library(Rtsne)
+tsne_x <- scale(as.matrix(x18))
+set.seed(123)
+tsne_fit <- Rtsne(tsne_x, dims = 2, perplexity = 30,
+                  max_iter = 1000, pca = FALSE, verbose = FALSE)
+tsne_data <- pca_data_18 %>%
+  select(season, team) %>%
+  mutate(TSNE1 = tsne_fit$Y[, 1], TSNE2 = tsne_fit$Y[, 2]) %>%
+  left_join(team_records %>% select(season, team, win_pct),
+            by = c("season", "team"))
+write.csv(tsne_data, "NFL_2015_2025_tSNE_reduced.csv", row.names = FALSE)
+```
+
+```{r pca-tsne-comparison, fig.width=10, fig.height=5.5, echo=show_helpers}
+library(patchwork)
+p1 <- ggplot(pca18_scores, aes(PC1, PC2))
+p2 <- ggplot(tsne_data, aes(TSNE1, TSNE2))
+common_style <- list(
+  geom_point(aes(color = win_pct), size = 2.4, alpha = 0.8),
+  scale_color_gradient2(low = "#2166AC", mid = "grey85",
+                        high = "#B2182B", midpoint = 0.5,
+                        limits = c(0, 1), labels = scales::label_percent()),
+  theme_minimal(), labs(color = "Win percentage")
+)
+p1 <- p1 + common_style +
+  labs(title = "PCA", subtitle = "Linear Dimensionality Reduction",
+       x = axis_label(1), y = axis_label(2))
+p2 <- p2 + common_style +
+  labs(title = "t-SNE", subtitle = "Nonlinear Dimensionality Reduction",
+       x = "t-SNE Dimension 1", y = "t-SNE Dimension 2")
+(p1 | p2) + plot_layout(guides = "collect")
+```
+
+# Prediction models and validation
+
+## Regression and baseline models
+
+Predict season $t$ using features from season $t-1$. The forecasting PCA is fitted only to training features. Linear regression predicts home-minus-away margin; logistic regression predicts the probability of a home win given a decisive outcome. Raw-feature and ridge logistic models test the value of retaining all 18 predictors. Accuracy, Brier score and log loss are calculated on identical non-tied games.
+
+```{r predictive-model, echo=show_helpers}
+fit_lagged_model <- function(train_end) {
+  train_x <- pca_data_18 %>%
+    filter(season <= train_end - 1L) %>%
+    select(all_of(features_18))
+  stopifnot(nrow(train_x) > 0L,
+            all(vapply(train_x, sd, numeric(1)) > 0))
+  sim_pca <- prcomp(train_x, center = TRUE, scale. = TRUE)
+  sim_var <- sim_pca$sdev^2 / sum(sim_pca$sdev^2)
+  sim_k <- which(cumsum(sim_var) >= 0.80)[1]
+  pc_names <- paste0("PC", seq_len(sim_k))
+  diff_names <- paste0("diff_", pc_names)
+
+  sim_scores <- predict(sim_pca,
+    newdata = pca_data_18 %>% select(all_of(features_18)))
+  team_strength <- bind_cols(
+    pca_data_18 %>% select(season, team),
+    as.data.frame(sim_scores[, pc_names, drop = FALSE])
+  ) %>% mutate(season = season + 1L)
+  home_pc <- team_strength %>% rename(home_team = team) %>%
+    rename_with(~ paste0("home_", .x), all_of(pc_names))
+  away_pc <- team_strength %>% rename(away_team = team) %>%
+    rename_with(~ paste0("away_", .x), all_of(pc_names))
+
+  make_matchups <- function(games) {
+    n_before <- nrow(games)
+    games <- games %>%
+      left_join(home_pc, by = c("season", "home_team")) %>%
+      left_join(away_pc, by = c("season", "away_team"))
+    for (pc in pc_names) {
+      games[[paste0("diff_", pc)]] <-
+        games[[paste0("home_", pc)]] - games[[paste0("away_", pc)]]
+    }
+    stopifnot(nrow(games) == n_before,
+              all(is.finite(as.matrix(games[, diff_names, drop = FALSE]))))
+    games
+  }
+  simulation_data <- schedule_data %>% filter(season >= 2016) %>%
+    make_matchups() %>% mutate(margin = home_score - away_score)
+  train_data <- simulation_data %>% filter(season <= train_end)
+  simulation_model <- lm(reformulate(diff_names, response = "margin"),
+                         data = train_data)
+  stopifnot(all(is.finite(coef(simulation_model))))
+  list(pca = sim_pca, k = sim_k, share = sim_var,
+       model = simulation_model, matchups = make_matchups,
+       data = simulation_data, train = train_data)
+}
+```
+
+```{r prediction-metrics}
+evaluate_model <- function(prob, actual) {
+  stopifnot(length(prob) == length(actual), length(prob) > 0L,
+            all(is.finite(prob)), all(prob >= 0 & prob <= 1),
+            all(actual %in% c(0L, 1L)))
+  p <- pmin(pmax(prob, 1e-10), 1 - 1e-10)
+  c(Accuracy = mean((prob >= 0.5) == actual),
+    Brier = mean((prob - actual)^2),
+    Log_Loss = -mean(actual * log(p) + (1 - actual) * log1p(-p)))
+}
+```
+
+## NFL schedule and teams
+
+Use the actual schedule, eight divisions and 32 franchises. `use_actual = FALSE` specifies a preseason forecast. `B` controls the number of simulations; reduce it for debugging.
+
+```{r season-setup}
+target_season <- 2026L
+use_actual <- FALSE
+B <- 10000L                    # Use 100L for a quick debugging run
+run_backtest <- TRUE
+B_backtest <- 2000L
+
+forecast_fit <- fit_lagged_model(target_season - 1L)
+
+divisions <- list(
+  AFC_East  = c("BUF", "MIA", "NE", "NYJ"),
+  AFC_North = c("BAL", "CIN", "CLE", "PIT"),
+  AFC_South = c("HOU", "IND", "JAX", "TEN"),
+  AFC_West  = c("DEN", "KC", "LV", "LAC"),
+  NFC_East  = c("DAL", "NYG", "PHI", "WAS"),
+  NFC_North = c("CHI", "DET", "GB", "MIN"),
+  NFC_South = c("ATL", "CAR", "NO", "TB"),
+  NFC_West  = c("ARI", "LA", "SF", "SEA")
+)
+division_lookup <- setNames(rep(names(divisions), lengths(divisions)),
+                            unlist(divisions, use.names = FALSE))
+teams <- sort(names(division_lookup))
+n_teams <- length(teams)
+division <- unname(division_lookup[teams])
+conference <- substr(division, 1, 3)
+stopifnot(n_teams == 32L, !anyDuplicated(teams))
+
+get_schedule <- function(year) {
+  nflreadr::load_schedules(year) %>%
+    mutate(home_team = standardize_team(home_team),
+           away_team = standardize_team(away_team))
+}
+
+schedule_future_all <- get_schedule(target_season)
+schedule_future <- schedule_future_all %>% filter(game_type == "REG")
+stopifnot(nrow(schedule_future) == 272L,
+          !anyDuplicated(schedule_future$game_id),
+          setequal(c(schedule_future$home_team,
+                     schedule_future$away_team), teams))
+```
+
+## Elo and lagged matchup features
+
+Elo starts at 1500, updates after each completed week, and carries two-thirds of the rating deviation into the next season in the initial model. Preseason Elo is frozen. Later we tune Elo parameters using earlier seasons only.
+
+```{r extended-elo, echo=show_helpers}
+# Include venue and a unique game ID without changing schedule_data.
+ext_history <- nflreadr::load_schedules(seasons) %>%
+  filter(game_type == "REG", !is.na(home_score), !is.na(away_score)) %>%
+  transmute(season = as.integer(season), week = as.integer(week),
+    game_id, gameday = as.Date(gameday), venue = location,
+    home_team = standardize_team(home_team),
+    away_team = standardize_team(away_team), home_score, away_score,
+    home_field = as.integer(location == "Home"),
+    margin = home_score - away_score) %>%
+  arrange(season, week, game_id)
+
+ext_keys <- c("season", "week", "home_team", "away_team",
+              "home_score", "away_score")
+stopifnot(nrow(ext_history) == nrow(schedule_data),
+          !anyNA(ext_history), !anyDuplicated(ext_history$game_id),
+          all(ext_history$venue %in% c("Home", "Neutral")),
+          nrow(anti_join(ext_history, schedule_data, by = ext_keys)) == 0L,
+          nrow(anti_join(schedule_data, ext_history, by = ext_keys)) == 0L,
+          all(ext_history$home_team %in% teams),
+          all(ext_history$away_team %in% teams))
+
+elo_K <- 20
+elo_H <- 50
+elo_carry <- 2/3
+elo_probability <- function(rating_diff, home_field) {
+  plogis(log(10) * (rating_diff + elo_H * home_field) / 400)
+}
+
+build_elo_history <- function(games) {
+  ratings <- setNames(rep(1500, length(teams)), teams)
+  games$elo_pre <- games$elo_week <- NA_real_
+  years <- sort(unique(games$season))
+  preseason_by_year <- list()
+  for (yr in years) {
+    if (yr != min(years)) ratings <- 1500 + elo_carry * (ratings - 1500)
+    preseason <- ratings
+    preseason_by_year[[as.character(yr)]] <- preseason
+    previous_last_day <- as.Date(NA_character_)
+    for (wk in sort(unique(games$week[games$season == yr]))) {
+      idx <- which(games$season == yr & games$week == wk)
+      # Guard against using a previous week's postponed game too early.
+      if (!is.na(previous_last_day) &&
+          min(games$gameday[idx]) <= previous_last_day) {
+        stop("Overlapping game weeks: weekly Elo needs kickoff-time ordering.")
+      }
+      previous_last_day <- max(games$gameday[idx])
+      h <- games$home_team[idx]; a <- games$away_team[idx]
+      games$elo_pre[idx] <- unname(preseason[h] - preseason[a]) / 400
+      games$elo_week[idx] <- unname(ratings[h] - ratings[a]) / 400
+      p <- elo_probability(unname(ratings[h] - ratings[a]),
+                           games$home_field[idx])
+      actual_score <- ifelse(games$margin[idx] > 0, 1,
+                             ifelse(games$margin[idx] < 0, 0, 0.5))
+      change <- elo_K * (actual_score - p)
+      # Apply all updates only after the entire week has been predicted.
+      for (j in seq_along(idx)) {
+        ratings[h[j]] <- ratings[h[j]] + change[j]
+        ratings[a[j]] <- ratings[a[j]] - change[j]
+      }
+      stopifnot(abs(sum(ratings) - 1500 * length(teams)) < 1e-6)
+    }
+  }
+  stopifnot(!anyNA(games$elo_pre), !anyNA(games$elo_week))
+  list(games = games, final_ratings = ratings,
+       preseason_by_year = preseason_by_year,
+       next_preseason = 1500 + elo_carry * (ratings - 1500))
+}
+elo_history <- build_elo_history(ext_history)
+
+# Week 1 ratings must equal that year's preseason ratings.
+stopifnot(all(abs(with(elo_history$games,
+  elo_pre[week == 1] - elo_week[week == 1])) < 1e-10))
+```
+
+```{r extended-matchup-features, echo=show_helpers}
+ext_raw_names <- paste0("d_", features_18)
+lag_raw <- pca_data_18 %>% mutate(season = season + 1L)
+lag_home <- lag_raw %>% rename(home_team = team) %>%
+  rename_with(~ paste0("h_", .x), all_of(features_18))
+lag_away <- lag_raw %>% rename(away_team = team) %>%
+  rename_with(~ paste0("a_", .x), all_of(features_18))
+
+add_raw_diffs <- function(games) {
+  n_before <- nrow(games)
+  # Reserve distinct names for lagged season features, keeping observed
+  # game-level EPA (h_off_epa, a_off_epa, etc.) unchanged.
+  h_lag <- lag_home %>%
+    rename_with(~ paste0("lag_", .x), all_of(paste0("h_", features_18)))
+  a_lag <- lag_away %>%
+    rename_with(~ paste0("lag_", .x), all_of(paste0("a_", features_18)))
+  lag_cols <- c(paste0("lag_h_", features_18),
+                paste0("lag_a_", features_18))
+  stopifnot(!any(lag_cols %in% names(games)),
+            !anyDuplicated(h_lag[c("season", "home_team")]),
+            !anyDuplicated(a_lag[c("season", "away_team")]))
+  out <- games %>%
+    left_join(h_lag, by = c("season", "home_team")) %>%
+    left_join(a_lag, by = c("season", "away_team"))
+  stopifnot(nrow(out) == n_before, all(lag_cols %in% names(out)),
+            all(is.finite(as.matrix(out[, lag_cols, drop = FALSE]))))
+  for (f in features_18) {
+    out[[paste0("d_", f)]] <- out[[paste0("lag_h_", f)]] -
+      out[[paste0("lag_a_", f)]]
+  }
+  stopifnot(all(is.finite(as.matrix(out[, ext_raw_names, drop = FALSE]))))
+  out %>% select(-all_of(lag_cols))
+}
+
+ext_games <- elo_history$games %>% filter(season >= 2016L) %>%
+  add_raw_diffs() %>% mutate(home_win = as.integer(margin > 0))
+stopifnot(nrow(ext_games) == sum(schedule_data$season >= 2016L))
+
+add_predictive_pcs <- function(games, pca, k) {
+  dx <- as.matrix(games[, ext_raw_names, drop = FALSE])
+  projected <- sweep(dx, 2, pca$scale, "/") %*%
+    pca$rotation[, seq_len(k), drop = FALSE]
+  colnames(projected) <- paste0("pcdiff_", seq_len(k))
+  bind_cols(games, as.data.frame(projected))
+}
+```
+
+## Ridge and rolling-origin model comparison
+
+Ridge adds an L2 penalty to the mean negative log likelihood. Tune its penalty using earlier validation years. The home-field coefficient is not penalized; no intercept is used so neutral-site predictions remain symmetric.
+
+```{r extended-ridge, echo=show_helpers}
+ridge_grid <- c(0.0001, 0.001, 0.01, 0.05, 0.1, 1)
+
+ridge_design <- function(data, scale_raw) {
+  cbind(home_field = data$home_field,
+        sweep(as.matrix(data[, ext_raw_names, drop = FALSE]),
+              2, scale_raw, "/"))
+}
+
+fit_ridge_logit <- function(data, lambda) {
+  data <- data %>% filter(margin != 0)
+  raw <- as.matrix(data[, ext_raw_names, drop = FALSE])
+  scale_raw <- sqrt(colMeans(raw^2))
+  scale_raw[scale_raw < 1e-12] <- 1
+  X <- ridge_design(data, scale_raw)
+  y <- data$home_win
+  penalty <- c(0, rep(lambda, ncol(X) - 1L))
+  # Numerically stable log(1+exp(eta)).
+  objective <- function(beta) {
+    eta <- drop(X %*% beta)
+    mean(pmax(eta, 0) + log1p(exp(-abs(eta))) - y * eta) +
+      sum(penalty * beta^2) / 2
+  }
+  gradient <- function(beta) {
+    eta <- drop(X %*% beta)
+    drop(crossprod(X, plogis(eta) - y)) / nrow(X) + penalty * beta
+  }
+  opt <- optim(rep(0, ncol(X)), objective, gradient, method = "BFGS",
+               control = list(maxit = 2000L, reltol = 1e-10))
+  stopifnot(opt$convergence == 0L, all(is.finite(opt$par)))
+  list(beta = opt$par, scale = scale_raw, lambda = lambda)
+}
+
+predict_ridge_logit <- function(fit, data) {
+  plogis(drop(ridge_design(data, fit$scale) %*% fit$beta))
+}
+
+# Each inner validation year uses only prior years for fitting and scaling.
+# Choose lambda on pooled inner-validation Brier score, not the outer test.
+tune_ridge <- function(train_end) {
+  inner_years <- seq.int(2018L, train_end)
+  stopifnot(train_end >= 2018L)
+  loss <- numeric(length(ridge_grid)); n_valid <- 0L
+  for (yr in inner_years) {
+    tr <- ext_games %>% filter(season < yr, margin != 0)
+    va <- ext_games %>% filter(season == yr, margin != 0)
+    stopifnot(nrow(tr) > 0L, nrow(va) > 0L)
+    for (j in seq_along(ridge_grid)) {
+      fit <- fit_ridge_logit(tr, ridge_grid[j])
+      p <- predict_ridge_logit(fit, va)
+      loss[j] <- loss[j] + sum((p - va$home_win)^2)
+    }
+    n_valid <- n_valid + nrow(va)
+  }
+  scores <- loss / n_valid
+  list(lambda = ridge_grid[which.min(scores)],
+       tuning = data.frame(lambda = ridge_grid, Brier = scores))
+}
+```
+
+```{r extended-model-functions, echo=show_helpers}
+preseason_models <- c("Baseline", "PCA_Linear", "PCA_Logistic",
+  "Raw18_Logistic", "Ridge_Logistic", "Elo_Preseason", "PCA_Elo_Preseason")
+weekly_models <- c("Elo_Weekly", "PCA_Elo_Weekly")
+model_labels <- c(Baseline = "Home-advantage baseline",
+  PCA_Linear = "PCA linear regression", PCA_Logistic = "PCA logistic regression",
+  Raw18_Logistic = "18-feature logistic regression",
+  Ridge_Logistic = "18-feature ridge logistic regression",
+  Elo_Preseason = "Preseason Elo", PCA_Elo_Preseason = "PCA + preseason Elo logistic",
+  Elo_Weekly = "Weekly Elo", PCA_Elo_Weekly = "PCA + weekly Elo logistic")
+
+fit_extended_models <- function(train_end) {
+  training <- ext_games %>% filter(season <= train_end)
+  x <- pca_data_18 %>% filter(season <= train_end - 1L) %>%
+    select(all_of(features_18))
+  pca <- prcomp(x, center = TRUE, scale. = TRUE)
+  share <- pca$sdev^2 / sum(pca$sdev^2)
+  k <- which(cumsum(share) >= 0.80)[1]
+  pc <- paste0("pcdiff_", seq_len(k))
+  training <- add_predictive_pcs(training, pca, k)
+  decisive_train <- training %>% filter(margin != 0)
+  # No intercept: the home-field coefficient is zero at neutral venues.
+  fit_logit <- function(variables) {
+    m <- glm(reformulate(c("home_field", variables), "home_win",
+                        intercept = FALSE), data = decisive_train,
+             family = binomial())
+    stopifnot(m$converged, all(is.finite(coef(m))))
+    m
+  }
+  margin_model <- lm(reformulate(c("home_field", pc), "margin",
+                                  intercept = FALSE), data = training)
+  stopifnot(all(is.finite(coef(margin_model))))
+  residual_pool <- residuals(margin_model)
+  residual_pool <- residual_pool - mean(residual_pool)
+  ridge_tuning <- tune_ridge(train_end)
+  list(train_end = train_end, pca = pca, k = k,
+       baseline = mean(decisive_train$home_win[decisive_train$home_field == 1L]),
+       linear = margin_model, residuals = residual_pool,
+       pca_logistic = fit_logit(pc), raw_logistic = fit_logit(ext_raw_names),
+       ridge = fit_ridge_logit(training, ridge_tuning$lambda),
+       hybrid_pre = fit_logit(c(pc, "elo_pre")),
+       hybrid_week = fit_logit(c(pc, "elo_week")),
+       ridge_tuning = ridge_tuning$tuning,
+       tie_rate = mean(training$margin == 0),
+       abs_margins = abs(training$margin[training$margin != 0]))
+}
+
+# Exact empirical probability, conditional on a nonzero rounded margin.
+ext_linear_probability <- function(mu, home_field, errors) {
+  vapply(seq_along(mu), function(i) {
+    pool <- if (home_field[i] == 0L) c(errors, -errors) else errors
+    margin <- round(mu[i] + pool)
+    decisive <- margin != 0
+    stopifnot(any(decisive))
+    mean(margin[decisive] > 0)
+  }, numeric(1))
+}
+
+predict_extended <- function(fit, games, include_weekly = TRUE) {
+  x <- add_predictive_pcs(games, fit$pca, fit$k)
+  mu <- predict(fit$linear, newdata = x)
+  result <- cbind(
+    Baseline = ifelse(x$home_field == 1L, fit$baseline, 0.5),
+    PCA_Linear = ext_linear_probability(mu, x$home_field, fit$residuals),
+    PCA_Logistic = predict(fit$pca_logistic, x, type = "response"),
+    Raw18_Logistic = predict(fit$raw_logistic, x, type = "response"),
+    Ridge_Logistic = predict_ridge_logit(fit$ridge, x),
+    Elo_Preseason = elo_probability(400 * x$elo_pre, x$home_field),
+    PCA_Elo_Preseason = predict(fit$hybrid_pre, x, type = "response"))
+  if (include_weekly) {
+    result <- cbind(result,
+      Elo_Weekly = elo_probability(400 * x$elo_week, x$home_field),
+      PCA_Elo_Weekly = predict(fit$hybrid_week, x, type = "response"))
+  }
+  stopifnot(all(is.finite(result)), all(result >= 0 & result <= 1))
+  result
+}
+```
+
+```{r extended-rolling-validation, echo=show_helpers}
+ext_test_years <- 2021:2025
+fold_predictions <- list()
+for (yr in ext_test_years) {
+  fit <- fit_extended_models(yr - 1L)
+  va <- ext_games %>% filter(season == yr, margin != 0)
+  probs <- predict_extended(fit, va)
+  stopifnot(nrow(probs) == nrow(va))
+  fold_predictions[[as.character(yr)]] <- bind_cols(
+    va %>% select(season, week, game_id, home_team, away_team, home_win),
+    as.data.frame(probs))
+}
+ext_predictions <- bind_rows(fold_predictions)
+stopifnot(!anyDuplicated(ext_predictions$game_id))
+
+ext_metrics <- function(data, models) {
+  bind_rows(lapply(models, function(m) {
+    scores <- evaluate_model(data[[m]], data$home_win)
+    data.frame(Model_ID = m, Model = unname(model_labels[m]),
+      N = nrow(data), Accuracy = unname(scores["Accuracy"]),
+      Brier = unname(scores["Brier"]), Log_Loss = unname(scores["Log_Loss"]))
+  })) %>% arrange(Brier)
+}
+
+all_ext_models <- c(preseason_models, weekly_models)
+metrics_by_year <- bind_rows(lapply(ext_test_years, function(yr) {
+  ext_metrics(filter(ext_predictions, season == yr), all_ext_models) %>%
+    mutate(Season = yr, Task = ifelse(Model_ID %in% weekly_models,
+                                     "Weekly", "Preseason"))
+}))
+pre_diagnostic <- ext_metrics(filter(ext_predictions, season == 2025L),
+                              preseason_models)
+pre_pooled <- ext_metrics(ext_predictions, preseason_models)
+
+knitr::kable(select(pre_pooled, -Model_ID), digits = 4,
+             caption = "Preseason forecasts: 2021-2025 decisive games")
+
+write.csv(ext_predictions, "NFL_Rolling_Origin_Game_Predictions.csv", row.names = FALSE)
+write.csv(metrics_by_year, "NFL_Rolling_Origin_Metrics_By_Year.csv", row.names = FALSE)
+write.csv(pre_diagnostic, "NFL_2025_Extended_Model_Comparison.csv", row.names = FALSE)
+write.csv(pre_pooled, "NFL_2021_2025_Preseason_Model_Comparison.csv", row.names = FALSE)
+```
+
+# Dynamic game-level features
+
+## Data validation and rolling averages
+
+Cross-check supplied game scores against nflverse. Derive observed game-level EPA and rest days from nflverse. Rolling three- and five-game statistics are calculated before updating each week; early-season windows use previous-season averages as priors, not invented games.
+
+```{r dynamic-provenance, echo=show_helpers}
+dyn_source_file <- "NFL_2015_2025.csv"
+stopifnot(file.exists(dyn_source_file))
+dyn_pfr <- read.csv(dyn_source_file, stringsAsFactors = FALSE) %>%
+  filter(game_type == "REG")
+dyn_pfr_team <- bind_rows(
+  dyn_pfr %>% transmute(season, week = as.integer(week_num),
+    team = standardize_team(winner_team), opponent = standardize_team(loser_team),
+    points_for = pts_w, points_against = pts_l),
+  dyn_pfr %>% transmute(season, week = as.integer(week_num),
+    team = standardize_team(loser_team), opponent = standardize_team(winner_team),
+    points_for = pts_l, points_against = pts_w))
+dyn_nfl_team <- team_games %>% transmute(season, week = as.integer(week),
+  team, opponent, points_for = score_for, points_against = score_against)
+stopifnot(nrow(dyn_pfr_team) == nrow(dyn_nfl_team),
+          !anyDuplicated(dyn_pfr_team), !anyDuplicated(dyn_nfl_team),
+          nrow(anti_join(dyn_pfr_team, dyn_nfl_team,
+                        by = names(dyn_pfr_team))) == 0L,
+          nrow(anti_join(dyn_nfl_team, dyn_pfr_team,
+                        by = names(dyn_pfr_team))) == 0L)
+cat("Matched team-game score rows:", nrow(dyn_pfr_team), "\n")
+
+# Rest is the known schedule-derived number of days since the last game.
+dyn_schedule <- nflreadr::load_schedules(seasons) %>%
+  filter(game_type == "REG", !is.na(home_score), !is.na(away_score)) %>%
+  select(game_id, home_rest, away_rest)
+stopifnot(!anyDuplicated(dyn_schedule$game_id))
+dyn_history <- ext_history %>% left_join(dyn_schedule, by = "game_id") %>%
+  arrange(season, week, game_id)
+stopifnot(nrow(dyn_history) == nrow(ext_history),
+          all(is.finite(dyn_history$home_rest)),
+          all(is.finite(dyn_history$away_rest)))
+
+# A separate cache stores observed game-level EPA, not simulated EPA.
+dyn_cache <- "nfl_game_epa_2016_2025.rds"
+if (file.exists(dyn_cache)) {
+  dyn_epa <- readRDS(dyn_cache)
+} else {
+  dyn_epa <- bind_rows(lapply(2016:2025, function(yr) {
+    completed_ids <- dyn_history$game_id[dyn_history$season == yr]
+    plays <- nflreadr::load_pbp(yr) %>%
+      filter(game_id %in% completed_ids, season_type == "REG", !is.na(posteam), !is.na(defteam),
+             rush == 1 | pass == 1, is.finite(epa)) %>%
+      transmute(game_id, posteam = standardize_team(posteam),
+                defteam = standardize_team(defteam), epa)
+    o <- plays %>% group_by(game_id, team = posteam) %>%
+      summarise(off_epa = mean(epa), off_plays = n(), .groups = "drop")
+    d <- plays %>% group_by(game_id, team = defteam) %>%
+      summarise(def_epa = mean(epa), def_plays = n(), .groups = "drop")
+    inner_join(o, d, by = c("game_id", "team")) %>% mutate(season = yr)
+  }))
+  saveRDS(dyn_epa, dyn_cache)
+}
+dyn_expected <- bind_rows(
+  dyn_history %>% filter(season >= 2016L) %>% transmute(game_id, team = home_team),
+  dyn_history %>% filter(season >= 2016L) %>% transmute(game_id, team = away_team))
+stopifnot(all(c("game_id", "team", "off_epa", "def_epa", "off_plays",
+                "def_plays", "season") %in% names(dyn_epa)),
+          !anyDuplicated(dyn_epa[c("game_id", "team")]),
+          nrow(anti_join(dyn_expected, dyn_epa, by = c("game_id", "team"))) == 0L,
+          nrow(anti_join(dyn_epa, dyn_expected, by = c("game_id", "team"))) == 0L,
+          all(is.finite(dyn_epa$off_epa)), all(is.finite(dyn_epa$def_epa)),
+          all(dyn_epa$off_plays > 0), all(dyn_epa$def_plays > 0))
+write.csv(dyn_epa, "NFL_observed_game_EPA_2016_2025.csv", row.names = FALSE)
+dyn_home_epa <- dyn_epa %>% select(game_id, home_team = team,
+  h_off_epa = off_epa, h_def_epa = def_epa)
+dyn_away_epa <- dyn_epa %>% select(game_id, away_team = team,
+  a_off_epa = off_epa, a_def_epa = def_epa)
+dyn_observed <- dyn_history %>% filter(season >= 2016L) %>%
+  left_join(dyn_home_epa, by = c("game_id", "home_team")) %>%
+  left_join(dyn_away_epa, by = c("game_id", "away_team"))
+stopifnot(nrow(dyn_observed) == sum(dyn_history$season >= 2016L),
+          all(is.finite(as.matrix(dyn_observed[, c("h_off_epa", "h_def_epa",
+                                                  "a_off_epa", "a_def_epa")]))))
+cat("Observed team-game EPA rows:", nrow(dyn_epa), "\n")
+cat("nflreadr version:", as.character(packageVersion("nflreadr")), "\n")
+```
+
+```{r dynamic-rolling-functions, echo=show_helpers}
+dyn_prior <- function(year) {
+  p <- pca_data_18 %>% filter(season == year - 1L) %>%
+    left_join(team_records %>% select(season, team, win_pct),
+              by = c("season", "team"))
+  p <- p[match(teams, p$team), ]
+  stopifnot(identical(as.character(p$team), teams), !anyNA(p$win_pct))
+  p
+}
+dyn_init_state <- function(year, rating = rep(1500, n_teams), full = FALSE) {
+  p <- dyn_prior(year)
+  buffer <- function(x) matrix(rep(x, 5L), nrow = n_teams)
+  s <- list(rating = as.numeric(rating),
+    margin = buffer(p$points_for - p$points_against),
+    win = buffer(p$win_pct))
+  if (full) {
+    s$off <- buffer(p$off_epa); s$def <- buffer(p$def_epa)
+    s$pf <- buffer(p$points_for); s$pa <- buffer(p$points_against)
+  }
+  s
+}
+# The schedule must contain no overlapping weeks or repeated team within a week.
+dyn_week_groups <- function(g) {
+  groups <- split(seq_len(nrow(g)), g$week)
+  last <- as.Date(NA_character_)
+  for (idx in groups) {
+    stopifnot(!anyDuplicated(c(g$home_team[idx], g$away_team[idx])))
+    if (!is.na(last)) stopifnot(min(as.Date(g$gameday[idx])) > last)
+    last <- max(as.Date(g$gameday[idx]))
+  }
+  groups
+}
+dyn_roll_features <- function(s, h, a, rest, full = FALSE) {
+  dif <- function(m, w) {
+    v <- rowMeans(m[, seq_len(w), drop = FALSE])
+    unname(v[h] - v[a])
+  }
+  out <- cbind(roll_margin3 = dif(s$margin, 3L),
+               roll_margin5 = dif(s$margin, 5L),
+               roll_win5 = dif(s$win, 5L),
+               rest_diff = rest / 7)
+  if (full) out <- cbind(out,
+    roll_off3 = dif(s$off, 3L), roll_off5 = dif(s$off, 5L),
+    roll_def3 = dif(s$def, 3L), roll_def5 = dif(s$def, 5L),
+    roll_pf5 = dif(s$pf, 5L), roll_pa5 = dif(s$pa, 5L))
+  out
+}
+dyn_shift <- function(m, h, a, vh, va) {
+  idx <- c(h, a)
+  stopifnot(!anyDuplicated(idx))
+  m[idx, ] <- cbind(c(vh, va), m[idx, 1:4, drop = FALSE])
+  m
+}
+dyn_update_roll <- function(s, h, a, margin, observed = NULL) {
+  score <- ifelse(margin > 0, 1, ifelse(margin < 0, 0, 0.5))
+  s$margin <- dyn_shift(s$margin, h, a, margin, -margin)
+  s$win <- dyn_shift(s$win, h, a, score, 1 - score)
+  if (!is.null(observed)) {
+    s$off <- dyn_shift(s$off, h, a, observed$h_off_epa, observed$a_off_epa)
+    s$def <- dyn_shift(s$def, h, a, observed$h_def_epa, observed$a_def_epa)
+    s$pf <- dyn_shift(s$pf, h, a, observed$home_score, observed$away_score)
+    s$pa <- dyn_shift(s$pa, h, a, observed$away_score, observed$home_score)
+  }
+  s
+}
+dyn_make_history <- function(g) {
+  result <- list()
+  for (yr in sort(unique(g$season))) {
+    d <- g %>% filter(season == yr) %>% arrange(week, game_id)
+    s <- dyn_init_state(yr, full = TRUE)
+    chunks <- list()
+    for (idx in dyn_week_groups(d)) {
+      w <- d[idx, ]; h <- match(w$home_team, teams); a <- match(w$away_team, teams)
+      # Generate predictors before observing or updating this week's outcomes.
+      f <- dyn_roll_features(s, h, a, w$home_rest - w$away_rest, full = TRUE)
+      chunks[[length(chunks) + 1L]] <- bind_cols(w, as.data.frame(f))
+      s <- dyn_update_roll(s, h, a, w$margin, observed = w)
+    }
+    result[[as.character(yr)]] <- bind_rows(chunks)
+  }
+  bind_rows(result)
+}
+dyn_games <- dyn_make_history(dyn_observed) %>% add_raw_diffs() %>%
+  mutate(home_win = as.integer(margin > 0))
+stopifnot(nrow(dyn_games) == nrow(dyn_observed), !anyDuplicated(dyn_games$game_id))
+# Week-1 rolling score difference must equal the previous-season difference.
+stopifnot(max(abs(with(filter(dyn_games, week == 1L),
+  roll_margin5 - (d_points_for - d_points_against)))) < 1e-8)
+write.csv(dyn_games %>% select(game_id, season, week, home_team, away_team,
+  starts_with("roll_"), rest_diff), "NFL_Observed_Pregame_Rolling_Features.csv",
+  row.names = FALSE)
+```
+
+## Tune Elo and fit dynamic models
+
+Tune $K$, home advantage and offseason carryover using prior seasons only. The score model uses lagged PCs, Elo, recent margins, wins and rest. The richer weekly model also uses recent EPA and scoring; both use ridge logistic regression with a fixed 0.01 penalty.
+
+```{r dynamic-elo-tuning, echo=show_helpers}
+dyn_grid <- expand.grid(K = c(10, 20, 35, 50), H = c(30, 50, 70),
+                        carry = c(0.5, 2/3, 0.85))
+dyn_elo_prob <- function(rh, ra, field, setting) {
+  plogis(log(10) * (rh - ra + setting$H * field) / 400)
+}
+dyn_elo_update <- function(r, h, a, field, margin, setting) {
+  p <- dyn_elo_prob(r[h], r[a], field, setting)
+  s <- ifelse(margin > 0, 1, ifelse(margin < 0, 0, 0.5))
+  delta <- setting$K * (s - p)
+  r[h] <- r[h] + delta; r[a] <- r[a] - delta
+  r
+}
+dyn_elo_path <- function(g, setting) {
+  r <- rep(1500, n_teams); names(r) <- teams
+  rating_diff <- rep(NA_real_, nrow(g)); probs <- rating_diff
+  start <- list()
+  for (yr in sort(unique(g$season))) {
+    if (yr != min(g$season)) r <- 1500 + setting$carry * (r - 1500)
+    start[[as.character(yr)]] <- r
+    ii <- which(g$season == yr); d <- g[ii, ]
+    for (idx in dyn_week_groups(d)) {
+      k <- ii[idx]; h <- match(g$home_team[k], teams); a <- match(g$away_team[k], teams)
+      rating_diff[k] <- (r[h] - r[a]) / 400
+      probs[k] <- dyn_elo_prob(r[h], r[a], g$home_field[k], setting)
+      r <- dyn_elo_update(r, h, a, g$home_field[k], g$margin[k], setting)
+    }
+  }
+  stopifnot(all(is.finite(rating_diff)), abs(sum(r) - 1500*n_teams) < 1e-6)
+  start[[as.character(max(g$season) + 1L)]] <- 1500 + setting$carry * (r - 1500)
+  list(diff = rating_diff, p = probs, start = start)
+}
+# Every path is forward-only; selecting a path uses earlier seasons only.
+dyn_paths <- lapply(seq_len(nrow(dyn_grid)), function(j)
+  dyn_elo_path(dyn_history, dyn_grid[j, ]))
+dyn_match <- match(dyn_games$game_id, dyn_history$game_id)
+stopifnot(!anyNA(dyn_match))
+dyn_choose_elo <- function(train_end) {
+  ii <- which(dyn_history$season >= 2018L & dyn_history$season <= train_end &
+                dyn_history$margin != 0)
+  stopifnot(length(ii) > 0L)
+  loss <- vapply(dyn_paths, function(p) mean((p$p[ii] -
+                         as.integer(dyn_history$margin[ii] > 0))^2), numeric(1))
+  which.min(loss)
+}
+```
+
+```{r dynamic-fit-models, echo=show_helpers}
+dyn_score_vars <- c("roll_margin3", "roll_margin5", "roll_win5", "rest_diff")
+dyn_full_vars <- c("roll_margin3", "roll_win5", "rest_diff", "roll_off3",
+  "roll_off5", "roll_def3", "roll_def5", "roll_pf5", "roll_pa5")
+dyn_lambda <- 0.01
+# Use RMS scaling and the ridge objective defined above.
+dyn_ridge <- function(d, vars, lambda = dyn_lambda, binary = TRUE) {
+  if (binary) d <- d[d$margin != 0, ]
+  x <- as.matrix(d[, vars, drop = FALSE]); sc <- sqrt(colMeans(x^2))
+  sc[sc < 1e-12] <- 1
+  X <- sweep(x, 2, sc, "/"); y <- if (binary) d$home_win else d$margin
+  pen <- ifelse(vars == "home_field", 0, lambda)
+  if (binary) {
+    obj <- function(b) {
+      z <- drop(X %*% b)
+      mean(pmax(z, 0) + log1p(exp(-abs(z))) - y*z) + sum(pen*b^2)/2
+    }
+    grad <- function(b) drop(crossprod(X, plogis(drop(X %*% b)) - y))/nrow(X) + pen*b
+    opt <- optim(rep(0, ncol(X)), obj, grad, method = "BFGS",
+                 control = list(maxit = 2000L, reltol = 1e-10))
+    stopifnot(opt$convergence == 0L, all(is.finite(opt$par)))
+    b <- opt$par
+    sigma <- NA_real_
+  } else {
+    # Ridge margin regression used only to generate conditional margin sizes.
+    b <- drop(solve(crossprod(X)/nrow(X) + diag(pen), crossprod(X,y)/nrow(X)))
+    sigma <- sqrt(mean((y - drop(X %*% b))^2))
+    stopifnot(is.finite(sigma), sigma > 0)
+  }
+  list(vars = vars, coef = setNames(b/sc, vars), sigma = sigma)
+}
+dyn_eta <- function(fit, x) {
+  drop(as.matrix(x[, fit$vars, drop = FALSE]) %*% fit$coef)
+}
+dyn_add_elo <- function(g, path_id) {
+  i <- match(g$game_id, dyn_history$game_id)
+  stopifnot(!anyNA(i))
+  g$dyn_elo <- dyn_paths[[path_id]]$diff[i]
+  g
+}
+```
+
+```{r dynamic-model-specification}
+dyn_fit_model <- function(train_end) {
+  id <- dyn_choose_elo(train_end)
+  x <- pca_data_18 %>% filter(season <= train_end - 1L) %>% select(all_of(features_18))
+  pca <- prcomp(x, center = TRUE, scale. = TRUE)
+  frac <- pca$sdev^2 / sum(pca$sdev^2); k <- which(cumsum(frac) >= .8)[1]
+  tr <- dyn_games %>% filter(season <= train_end) %>% dyn_add_elo(id) %>%
+    add_predictive_pcs(pca, k)
+  common <- c("home_field", paste0("pcdiff_", seq_len(k)), "dyn_elo")
+  score_vars <- c(common, dyn_score_vars)
+  full_vars <- c(common, dyn_full_vars)
+  list(train_end = train_end, id = id, setting = dyn_grid[id, ], pca = pca, k = k,
+       score = dyn_ridge(tr, score_vars), rich = dyn_ridge(tr, full_vars),
+       margin = dyn_ridge(tr, score_vars, binary = FALSE),
+       tie_rate = mean(tr$margin == 0), abs_margins = abs(tr$margin[tr$margin != 0]))
+}
+dyn_predict_week <- function(fit, games) {
+  g <- games %>% dyn_add_elo(fit$id) %>% add_predictive_pcs(fit$pca, fit$k)
+  cbind(Tuned_Weekly_Elo = dyn_elo_prob(400*g$dyn_elo, 0, g$home_field, fit$setting),
+        Dynamic_Score = plogis(dyn_eta(fit$score, g)),
+        Dynamic_EPA = plogis(dyn_eta(fit$rich, g)))
+}
+```
+
+```{r dynamic-weekly-evaluation, echo=show_helpers}
+dyn_fits <- setNames(lapply(2020:2024, dyn_fit_model), as.character(2021:2025))
+dyn_week_predictions <- bind_rows(lapply(2021:2025, function(yr) {
+  d <- dyn_games %>% filter(season == yr, margin != 0)
+  f <- dyn_fits[[as.character(yr)]]
+  p <- dyn_predict_week(f, d)
+  bind_cols(d %>% select(game_id, season, home_win), as.data.frame(p))
+}))
+dyn_week_predictions <- dyn_week_predictions %>% left_join(
+  ext_predictions %>% select(game_id, actual_check = home_win, Baseline, Elo_Weekly, PCA_Elo_Weekly),
+  by = "game_id")
+stopifnot(nrow(dyn_week_predictions) == nrow(ext_predictions),
+          !anyNA(dyn_week_predictions), !anyDuplicated(dyn_week_predictions$game_id),
+          all(dyn_week_predictions$home_win == dyn_week_predictions$actual_check))
+dyn_week_predictions <- dyn_week_predictions %>% select(-actual_check)
+dyn_week_models <- c("Baseline", "Elo_Weekly", "PCA_Elo_Weekly",
+                      "Tuned_Weekly_Elo", "Dynamic_Score", "Dynamic_EPA")
+dyn_eval <- function(d) {
+  bind_rows(lapply(dyn_week_models, function(m) {
+    z <- evaluate_model(d[[m]], d$home_win)
+    data.frame(Model = m, N = nrow(d), Accuracy = unname(z[1]),
+               Brier = unname(z[2]), Log_Loss = unname(z[3]))
+  })) %>% arrange(Brier)
+}
+dyn_week_pooled <- dyn_eval(dyn_week_predictions)
+dyn_week_2025 <- dyn_eval(filter(dyn_week_predictions, season == 2025L))
+dyn_week_by_year <- bind_rows(lapply(2021:2025, function(yr)
+  dyn_eval(filter(dyn_week_predictions, season == yr)) %>% mutate(Season = yr)))
+dyn_settings <- bind_rows(lapply(names(dyn_fits), function(yr)
+  mutate(dyn_fits[[yr]]$setting, Test_season = as.integer(yr))))
+write.csv(dyn_week_predictions, "NFL_Dynamic_Weekly_Predictions.csv", row.names = FALSE)
+write.csv(dyn_week_by_year, "NFL_Dynamic_Weekly_Metrics_By_Year.csv", row.names = FALSE)
+write.csv(dyn_week_pooled, "NFL_Dynamic_Weekly_Model_Comparison.csv", row.names = FALSE)
+write.csv(dyn_settings, "NFL_Dynamic_Elo_Settings.csv", row.names = FALSE)
+```
+
+# Quarterback information
+
+## QB data and pregame predictors
+
+Use nflverse's observed 2015-2025 weekly QB statistics. The preseason proxy is the previous season's workload leader; the weekly proxy updates only after a completed game. Neither proxy is a verified starter. Calculate completion, yards, TD, interception, sack and EPA rates over up to 16 appearances, plus five-game EPA and workload. Shrink small samples toward the previous season's league rates using 50 pseudo-opportunities. No current-game statistics enter its prediction.
+
+```{r qb-source, message=FALSE, echo=show_helpers}
+qb_cache <- "nfl_observed_qb_weekly_2015_2025_v1.rds"
+qb_source_years <- 2015:2025
+qb_needed <- c("season", "week", "season_type", "team", "opponent_team",
+  "player_id", "player_name", "position", "attempts", "completions",
+  "passing_yards", "passing_tds", "passing_interceptions", "sacks_suffered",
+  "passing_epa")
+
+qb_read_season <- function(yr) {
+  d <- nflreadr::load_player_stats(yr, summary_level = "week")
+  # Documented older names, used only if the current field is absent.
+  aliases <- c(team = "recent_team", passing_interceptions = "interceptions",
+               sacks_suffered = "sacks")
+  for (nm in names(aliases)) {
+    old <- unname(aliases[nm])
+    if (!nm %in% names(d) && old %in% names(d)) d[[nm]] <- d[[old]]
+  }
+  missing_cols <- setdiff(qb_needed, names(d))
+  if (length(missing_cols)) stop("Missing nflverse QB fields: ",
+                                  paste(missing_cols, collapse = ", "))
+  d %>% filter(season == yr, season_type == "REG", position == "QB") %>%
+    select(all_of(qb_needed))
+}
+if (file.exists(qb_cache)) {
+  qb_raw <- readRDS(qb_cache)
+} else {
+  if (!"summary_level" %in% names(formals(nflreadr::load_player_stats)))
+    stop("Update nflreadr to version 1.5.0 or later in the RStudio Console.")
+  qb_raw <- bind_rows(lapply(qb_source_years, qb_read_season))
+  saveRDS(qb_raw, qb_cache)
+}
+stopifnot(all(qb_needed %in% names(qb_raw)),
+          setequal(unique(qb_raw$season), qb_source_years),
+          all(qb_raw$season_type == "REG"), all(qb_raw$position == "QB"))
+qb_raw <- qb_raw %>% mutate(season = as.integer(season), week = as.integer(week),
+  player_id = as.character(player_id), team = standardize_team(team),
+  opponent_team = standardize_team(opponent_team))
+# This export contains observed QB statistics only (including zero-use rows).
+write.csv(qb_raw, "NFL_QB_2015_2025.csv", row.names = FALSE)
+
+qb_game_keys <- bind_rows(
+  dyn_history %>% transmute(game_id, season, week, team = home_team,
+                            opponent_team = away_team),
+  dyn_history %>% transmute(game_id, season, week, team = away_team,
+                            opponent_team = home_team))
+qb_keys <- c("season", "week", "team", "opponent_team")
+stopifnot(!anyDuplicated(qb_game_keys[qb_keys]))
+qb_bad_workload <- qb_raw %>% filter(!is.finite(attempts) | !is.finite(sacks_suffered) |
+  attempts < 0 | sacks_suffered < 0)
+qb_used <- qb_raw %>% filter(is.finite(attempts), is.finite(sacks_suffered),
+  attempts >= 0, sacks_suffered >= 0) %>%
+  mutate(pass_plays = attempts + sacks_suffered) %>% filter(pass_plays > 0)
+stopifnot(!anyNA(qb_used[c(qb_keys, "player_id")]),
+          all(nzchar(qb_used$player_id)),
+          !anyDuplicated(qb_used[c(qb_keys, "player_id")]))
+qb_unmatched <- anti_join(qb_used, qb_game_keys, by = qb_keys)
+if (nrow(qb_unmatched)) {
+  write.csv(qb_unmatched, "NFL_QB_Unmatched_Source_Rows.csv", row.names = FALSE)
+  stop("Unmatched QB rows; inspect NFL_QB_Unmatched_Source_Rows.csv.")
+}
+qb_used <- qb_used %>% inner_join(qb_game_keys, by = qb_keys) %>%
+  arrange(season, week, game_id, player_id)
+stopifnot(!anyDuplicated(qb_used[c("game_id", "team", "player_id")]))
+
+# Choose a workload leader after the game, never before it is observed.
+qb_primary <- qb_used %>% arrange(game_id, team, desc(pass_plays), player_id) %>%
+  group_by(game_id, team) %>% slice_head(n = 1L) %>% ungroup() %>%
+  select(game_id, season, week, team, player_id, pass_plays)
+qb_source_coverage <- qb_game_keys %>% left_join(
+  qb_primary %>% select(game_id, team, player_id), by = c("game_id", "team")) %>%
+  group_by(season) %>% summarise(Team_games = n(),
+    QB_matched = sum(!is.na(player_id)), QB_missing = sum(is.na(player_id)),
+    Coverage = mean(!is.na(player_id)), .groups = "drop")
+stopifnot(nrow(qb_source_coverage) == length(qb_source_years),
+          all(qb_source_coverage$QB_matched > 0))
+write.csv(qb_source_coverage, "NFL_QB_Source_Coverage.csv", row.names = FALSE)
+```
+
+```{r qb-pregame-features, echo=show_helpers}
+qb_specs <- data.frame(
+  feature = c("epa16", "completion16", "yards16", "td16", "int16", "sack16", "epa5"),
+  numerator = c("passing_epa", "completions", "passing_yards", "passing_tds",
+                "passing_interceptions", "sacks_suffered", "passing_epa"),
+  denominator = c("pass_plays", "attempts", "attempts", "attempts", "attempts",
+                  "pass_plays", "pass_plays"),
+  window = c(rep(16L, 6), 5L), stringsAsFactors = FALSE)
+qb_feature_names <- c(qb_specs$feature, "history_log")
+qb_pre_vars <- paste0("qb_pre_", qb_feature_names)
+qb_week_vars <- c(paste0("qb_week_", qb_feature_names), "qb_week_recent_change")
+qb_prior_weight <- 50
+qb_player_history <- split(as.data.frame(qb_used), qb_used$player_id)
+qb_name_lookup <- qb_used %>% arrange(desc(season), desc(week)) %>%
+  distinct(player_id, .keep_all = TRUE) %>% select(player_id, player_name)
+qb_names <- setNames(qb_name_lookup$player_name, qb_name_lookup$player_id)
+
+qb_totals <- function(d, numerator, denominator) {
+  if (is.null(d) || nrow(d) == 0L) return(c(num = 0, den = 0))
+  n <- d[[numerator]]; w <- d[[denominator]]
+  ok <- is.finite(n) & is.finite(w) & w > 0
+  c(num = sum(n[ok]), den = sum(w[ok]))
+}
+qb_league_prior <- function(yr) {
+  d <- qb_used %>% filter(season == yr - 1L)
+  out <- vapply(seq_len(nrow(qb_specs)), function(j) {
+    z <- qb_totals(d, qb_specs$numerator[j], qb_specs$denominator[j])
+    stopifnot(z[["den"]] > 0)
+    unname(z[["num"]] / z[["den"]])
+  }, numeric(1))
+  setNames(out, qb_specs$feature)
+}
+qb_last_rows <- function(d, n) {
+  if (is.null(d) || nrow(d) == 0L) return(d)
+  i <- seq.int(max(1L, nrow(d) - n + 1L), nrow(d))
+  d[i, , drop = FALSE]
+}
+qb_rates_at <- function(id, yr, wk, prior) {
+  # Explicit row indexing avoids tibble/nflverse tail-method dispatch.
+  d <- if (!is.na(id) && nzchar(id)) qb_player_history[[id]] else NULL
+  if (!is.null(d)) {
+    d <- as.data.frame(d)
+    keep <- which(d$season < yr | (d$season == yr & d$week < wk))
+    d <- d[keep, , drop = FALSE]
+  }
+  rates <- vapply(seq_len(nrow(qb_specs)), function(j) {
+    recent <- qb_last_rows(d, qb_specs$window[j])
+    z <- qb_totals(recent, qb_specs$numerator[j], qb_specs$denominator[j])
+    (z[["num"]] + qb_prior_weight * prior[[qb_specs$feature[j]]]) /
+      (z[["den"]] + qb_prior_weight)
+  }, numeric(1))
+  recent16 <- qb_last_rows(d, 16L)
+  volume <- if (is.null(recent16)) 0 else sum(recent16$pass_plays)
+  setNames(c(rates, log1p(volume)), qb_feature_names)
+}
+qb_preseason_ids <- function(yr) {
+  leaders <- qb_used %>% filter(season == yr - 1L) %>%
+    group_by(team, player_id) %>% summarise(workload = sum(pass_plays), .groups = "drop") %>%
+    arrange(team, desc(workload), player_id) %>% group_by(team) %>%
+    slice_head(n = 1L) %>% ungroup()
+  setNames(as.character(leaders$player_id[match(teams, leaders$team)]), teams)
+}
+qb_snapshot <- function(ids, yr, wk, prior) {
+  m <- t(vapply(unname(ids), qb_rates_at, setNames(numeric(length(qb_feature_names)),
+    qb_feature_names), yr = yr, wk = wk, prior = prior))
+  dimnames(m) <- list(teams, qb_feature_names)
+  stopifnot(all(is.finite(m)))
+  m
+}
+qb_diff_matrix <- function(m, h, a, prefix) {
+  z <- m[h, , drop = FALSE] - m[a, , drop = FALSE]
+  colnames(z) <- paste0(prefix, colnames(m)); rownames(z) <- NULL
+  z
+}
+
+# Preseason features are frozen at week 1; the 2026 snapshot uses 2025 or earlier only.
+qb_preseason <- setNames(lapply(2016:2026, function(yr) {
+  ids <- qb_preseason_ids(yr)
+  prior <- qb_league_prior(yr)
+  list(ids = ids, prior = prior, features = qb_snapshot(ids, yr, 1L, prior))
+}), as.character(2016:2026))
+qb_preseason_export <- bind_rows(lapply(names(qb_preseason), function(y) {
+  q <- qb_preseason[[y]]
+  bind_cols(data.frame(season = as.integer(y), team = teams,
+    qb_proxy_id = unname(q$ids), qb_proxy_name = unname(qb_names[q$ids])),
+    as.data.frame(q$features))
+}))
+write.csv(qb_preseason_export, "NFL_QB_Preseason_Features_2016_2026.csv", row.names = FALSE)
+
+qb_week_history <- function(g) {
+  chunks <- list(); audits <- list()
+  for (yr in sort(unique(g$season))) {
+    d <- g %>% filter(season == yr) %>% arrange(week, game_id)
+    pre <- qb_preseason[[as.character(yr)]]
+    ids <- pre$ids; change <- setNames(rep(0, n_teams), teams)
+    for (idx in dyn_week_groups(d)) {
+      w <- d[idx, ]; wk <- unique(w$week)
+      stopifnot(length(wk) == 1L)
+      h <- match(w$home_team, teams); a <- match(w$away_team, teams)
+      # Only player statistics strictly earlier than this week are queried.
+      current <- qb_snapshot(ids, yr, wk, pre$prior)
+      f0 <- qb_diff_matrix(pre$features, h, a, "qb_pre_")
+      f1 <- qb_diff_matrix(current, h, a, "qb_week_")
+      chunks[[length(chunks) + 1L]] <- bind_cols(w %>% select(game_id),
+        as.data.frame(f0), as.data.frame(f1),
+        data.frame(qb_week_recent_change = unname(change[h] - change[a])))
+      # Now retrieve this week's observed leaders ONLY for audit and next-week update.
+      played <- qb_primary %>% filter(season == yr, week == wk)
+      key <- paste(played$game_id, played$team, sep = "|")
+      observed_h <- played$player_id[match(paste(w$game_id, w$home_team, sep = "|"), key)]
+      observed_a <- played$player_id[match(paste(w$game_id, w$away_team, sep = "|"), key)]
+      audits[[length(audits) + 1L]] <- data.frame(game_id = rep(w$game_id, 2L),
+        season = yr, week = wk, team = teams[c(h, a)],
+        projected_id = unname(ids[c(h, a)]), observed_leader_id = c(observed_h, observed_a))
+      # No current-week outcomes/statistics were used in the predictors above.
+      idx_team <- c(h, a); observed <- c(observed_h, observed_a)
+      have <- !is.na(observed)
+      if (any(have)) {
+        t <- idx_team[have]; new_id <- observed[have]
+        change[t] <- as.integer(!is.na(ids[t]) & ids[t] != new_id)
+        ids[t] <- new_id
+      }
+      # If a leader is missing, retain the previous proxy and record the missing audit.
+    }
+  }
+  list(features = bind_rows(chunks), audit = bind_rows(audits))
+}
+qb_week <- qb_week_history(dyn_history %>% filter(season >= 2016L))
+qb_features <- qb_week$features
+stopifnot(nrow(qb_features) == nrow(dyn_games), !anyDuplicated(qb_features$game_id),
+          setequal(qb_features$game_id, dyn_games$game_id),
+          all(is.finite(as.matrix(qb_features[, c(qb_pre_vars, qb_week_vars)]))))
+qb_games <- dyn_games %>% left_join(qb_features, by = "game_id")
+stopifnot(nrow(qb_games) == nrow(dyn_games),
+          all(is.finite(as.matrix(qb_games[, c(qb_pre_vars, qb_week_vars)]))))
+# Both QB specifications must coincide in week 1 (and no prior change is known).
+qb_w1 <- qb_games %>% filter(week == 1L)
+stopifnot(max(abs(as.matrix(qb_w1[, qb_pre_vars]) -
+  as.matrix(qb_w1[, qb_week_vars[seq_along(qb_pre_vars)]]))) < 1e-10,
+  all(qb_w1$qb_week_recent_change == 0))
+write.csv(qb_features, "NFL_QB_Pregame_Matchup_Features.csv", row.names = FALSE)
+# The retrospective leader is an audit column only; never merged into qb_games.
+write.csv(qb_week$audit, "NFL_QB_Proxy_Audit.csv", row.names = FALSE)
+qb_proxy_summary <- qb_week$audit %>% group_by(season) %>%
+  summarise(Team_games = n(), Observed_leader = sum(!is.na(observed_leader_id)),
+    Both_known = sum(!is.na(projected_id) & !is.na(observed_leader_id)),
+    Matches = sum(!is.na(projected_id) & !is.na(observed_leader_id) &
+                    projected_id == observed_leader_id, na.rm = TRUE),
+    Match_rate = ifelse(Both_known > 0, Matches / Both_known, NA_real_), .groups = "drop")
+```
+
+```{r qb-audit-summary, echo=FALSE}
+knitr::kable(data.frame(
+  Measure = c("Observed QB records", "Matched positive-workload records",
+    "Team-games without matched QB", "Team-game coverage", "Proxy match rate"),
+  Value = c(nrow(qb_raw), nrow(qb_used), sum(qb_source_coverage$QB_missing),
+    scales::percent(sum(qb_source_coverage$QB_matched) /
+      sum(qb_source_coverage$Team_games), accuracy = 0.01),
+    scales::percent(sum(qb_proxy_summary$Matches) /
+      sum(qb_proxy_summary$Both_known), accuracy = 0.1))
+), caption = "QB data coverage and proxy audit")
+```
+
+## Weekly model comparison
+
+Use expanding training windows and test seasons 2021-2025. Compare each QB model against its team-only counterpart. The frozen-QB model still updates team statistics in weekly evaluation. The 2025 results are exploratory because that season has already been inspected.
+
+```{r qb-models}
+qb_fit_models <- function(base) {
+  tr <- qb_games %>% filter(season <= base$train_end) %>%
+    dyn_add_elo(base$id) %>% add_predictive_pcs(base$pca, base$k)
+  frozen_vars <- c(base$score$vars, qb_pre_vars)
+  weekly_vars <- c(base$score$vars, qb_week_vars)
+  rich_vars <- c(base$rich$vars, qb_week_vars)
+  # Same ridge scale and penalty, no intercept, same decisive-game fitting policy.
+  frozen <- dyn_ridge(tr, frozen_vars)
+  list(base = base, frozen = frozen,
+       frozen_margin = dyn_ridge(tr, frozen_vars, binary = FALSE),
+       weekly = dyn_ridge(tr, weekly_vars), rich = dyn_ridge(tr, rich_vars))
+}
+qb_predict <- function(fit, games) {
+  g <- games %>% dyn_add_elo(fit$base$id) %>%
+    add_predictive_pcs(fit$base$pca, fit$base$k)
+  cbind(QB_Frozen_Score = plogis(dyn_eta(fit$frozen, g)),
+        QB_Weekly_Score = plogis(dyn_eta(fit$weekly, g)),
+        QB_Weekly_EPA = plogis(dyn_eta(fit$rich, g)))
+}
+```
+
+```{r qb-rolling-validation, echo=show_helpers}
+qb_fits <- lapply(dyn_fits, qb_fit_models)
+qb_predictions <- bind_rows(lapply(2021:2025, function(yr) {
+  g <- qb_games %>% filter(season == yr, margin != 0)
+  p <- qb_predict(qb_fits[[as.character(yr)]], g)
+  stopifnot(all(is.finite(p)), all(p >= 0 & p <= 1))
+  bind_cols(g %>% select(game_id, season, home_win), as.data.frame(p))
+})) %>% left_join(dyn_week_predictions %>% select(game_id, y_check = home_win,
+  Baseline, Tuned_Weekly_Elo, Dynamic_Score, Dynamic_EPA, PCA_Elo_Weekly), by = "game_id")
+stopifnot(nrow(qb_predictions) == nrow(dyn_week_predictions),
+          !anyNA(qb_predictions), !anyDuplicated(qb_predictions$game_id),
+          all(qb_predictions$home_win == qb_predictions$y_check))
+qb_predictions <- qb_predictions %>% select(-y_check)
+qb_model_names <- c("Baseline", "Tuned_Weekly_Elo", "PCA_Elo_Weekly", "Dynamic_Score",
+  "Dynamic_EPA", "QB_Frozen_Score", "QB_Weekly_Score", "QB_Weekly_EPA")
+qb_evaluate <- function(d) {
+  bind_rows(lapply(qb_model_names, function(m) {
+    z <- evaluate_model(d[[m]], d$home_win)
+    data.frame(Model = m, N = nrow(d), Accuracy = unname(z[1]),
+               Brier = unname(z[2]), Log_Loss = unname(z[3]))
+  })) %>% arrange(Brier)
+}
+qb_pooled <- qb_evaluate(qb_predictions)
+qb_dev <- qb_evaluate(filter(qb_predictions, season <= 2024L))
+qb_2025 <- qb_evaluate(filter(qb_predictions, season == 2025L))
+qb_by_year <- bind_rows(lapply(2021:2025, function(yr)
+  qb_evaluate(filter(qb_predictions, season == yr)) %>% mutate(Season = yr)))
+write.csv(qb_predictions, "NFL_QB_Weekly_Predictions.csv", row.names = FALSE)
+write.csv(qb_pooled, "NFL_QB_Weekly_Model_Comparison.csv", row.names = FALSE)
+write.csv(qb_by_year, "NFL_QB_Weekly_Metrics_By_Year.csv", row.names = FALSE)
+write.csv(qb_dev, "NFL_QB_2021_2024_Model_Comparison.csv", row.names = FALSE)
+write.csv(qb_2025, "NFL_QB_2025_Model_Comparison.csv", row.names = FALSE)
+knitr::kable(qb_pooled, digits = 4, caption = "Weekly QB ablation: pooled 2021-2025")
+```
+
+```{r qb-model-diagnostics, echo=show_helpers}
+knitr::kable(qb_2025, digits = 4, caption = "Weekly QB ablation: 2025 diagnostic")
+# Paired Brier differences on exactly the same games; negative means improvement.
+qb_pairs <- c(QB_Frozen_Score = "Dynamic_Score", QB_Weekly_Score = "Dynamic_Score",
+              QB_Weekly_EPA = "Dynamic_EPA")
+qb_ablation <- bind_rows(lapply(names(qb_pairs), function(m) {
+  old <- unname(qb_pairs[m]); d <- qb_predictions
+  bind_rows(lapply(c(2021:2025, 0L), function(yr) {
+    z <- if (yr == 0L) d else d[d$season == yr, ]
+    data.frame(Season = if (yr == 0L) "Pooled" else as.character(yr),
+      QB_model = m, Reference = old,
+      Delta_Brier = mean((z[[m]] - z$home_win)^2 - (z[[old]] - z$home_win)^2),
+      Delta_Accuracy = mean((z[[m]] >= .5) == z$home_win) -
+        mean((z[[old]] >= .5) == z$home_win))
+  }))
+}))
+write.csv(qb_ablation, "NFL_QB_Paired_Ablation.csv", row.names = FALSE)
+knitr::kable(filter(qb_ablation, Season == "Pooled"), digits = 4,
+             caption = "Incremental QB information: paired differences")
+```
+
+```{r qb-performance-plot, fig.width=8, fig.height=5, echo=show_helpers}
+ggplot(qb_by_year %>% filter(Model %in% c("Dynamic_Score", "Dynamic_EPA",
+        "QB_Frozen_Score", "QB_Weekly_Score", "QB_Weekly_EPA")),
+       aes(Season, Brier, color = Model, group = Model)) +
+  geom_line() + geom_point(size = 2) + scale_x_continuous(breaks = 2021:2025) +
+  labs(title = "Incremental value of quarterback features",
+       subtitle = "Weekly rolling-origin forecasts; lower Brier is better",
+       y = "Brier score", x = "Test season") + theme_minimal() +
+  theme(legend.position = "bottom") + guides(color = guide_legend(ncol = 2))
+```
+
+# Full-season Monte Carlo simulation
+
+## Schedule, standings and playoffs
+
+Simulate all 272 regular-season games, rank the teams, advance four division winners and three wild cards per conference, and reseed after the Wild Card round. The Super Bowl uses a neutral venue. Tiebreakers approximate NFL rules using simulated standings and margins; exact scores and overtime are not modeled.
+
+```{r prepare-season-engine, echo=show_helpers}
+prepare_season <- function(schedule, fitted_model, keep_actual = FALSE) {
+  schedule <- schedule %>% filter(game_type == "REG")
+  year <- unique(schedule$season)
+  stopifnot(length(year) == 1L, year >= 2021L,
+            nrow(schedule) == 272L,
+            !anyDuplicated(schedule$game_id),
+            all(schedule$location %in% c("Home", "Neutral")))
+
+  all_matchups <- expand.grid(home_team = teams, away_team = teams,
+                             stringsAsFactors = FALSE) %>%
+    filter(home_team != away_team) %>% mutate(season = year) %>%
+    fitted_model$matchups()
+  mu <- matrix(NA_real_, n_teams, n_teams,
+               dimnames = list(teams, teams))
+  mu[cbind(match(all_matchups$home_team, teams),
+           match(all_matchups$away_team, teams))] <-
+    predict(fitted_model$model, newdata = all_matchups)
+  home_adv <- unname(coef(fitted_model$model)["(Intercept)"])
+  residual_pool <- residuals(fitted_model$model)
+  residual_pool <- residual_pool - mean(residual_pool)
+
+  h <- match(schedule$home_team, teams)
+  a <- match(schedule$away_team, teams)
+  stopifnot(!anyNA(h), !anyNA(a), all(h != a))
+  game_mu <- mu[cbind(h, a)] -
+    home_adv * (schedule$location == "Neutral")
+  actual_margin <- schedule$home_score - schedule$away_score
+  fixed <- keep_actual & !is.na(actual_margin)
+
+  hi <- h + (a - 1L) * n_teams
+  ai <- a + (h - 1L) * n_teams
+  G <- matrix(tabulate(c(hi, ai), nbins = n_teams^2), n_teams)
+  stopifnot(all(rowSums(G) == 17L), all(is.finite(game_mu)),
+            all(is.finite(mu[row(mu) != col(mu)])))
+
+  incidence <- matrix(0, n_teams, length(h))
+  incidence[cbind(h, seq_along(h))] <- 1
+  incidence[cbind(a, seq_along(a))] <- -1
+
+  historical_tie_rate <- mean(fitted_model$train$margin == 0)
+  calibration <- sample(fitted(fitted_model$model), 100000L, replace = TRUE) +
+    sample(residual_pool, 100000L, replace = TRUE)
+  tie_cutoff <- if (historical_tie_rate > 0) {
+    unname(quantile(abs(calibration), historical_tie_rate))
+  } else -1
+
+  list(year = year, schedule = schedule, mu = mu,
+       home_adv = home_adv, residuals = residual_pool,
+       game_mu = game_mu, actual_margin = actual_margin,
+       fixed = fixed, hi = hi, ai = ai, G = G,
+       incidence = incidence, tie_cutoff = tie_cutoff,
+       same_div = outer(division, division, "=="),
+       same_conf = outer(conference, conference, "=="))
+}
+
+set.seed(5211)
+engine <- prepare_season(schedule_future, forecast_fit, use_actual)
+cat("Games fixed at their actual results:", sum(engine$fixed), "\n")
+cat("Games to simulate:", sum(!engine$fixed), "\n")
+```
+
+```{r regular-season, echo=show_helpers}
+simulate_regular_season <- function(e) {
+  margin <- e$game_mu + sample(e$residuals, length(e$game_mu),
+                               replace = TRUE)
+  margin[abs(margin) <= e$tie_cutoff] <- 0
+  margin[e$fixed] <- e$actual_margin[e$fixed]
+
+  W_win <- matrix(tabulate(c(e$hi[margin > 0], e$ai[margin < 0]),
+                           nbins = n_teams^2), n_teams)
+  W_tie <- matrix(tabulate(c(e$hi[margin == 0], e$ai[margin == 0]),
+                           nbins = n_teams^2), n_teams)
+  W <- W_win + 0.5 * W_tie
+  wins <- rowSums(W_win)
+  ties <- rowSums(W_tie)
+  games <- rowSums(e$G)
+  win_pct <- rowSums(W) / games
+
+  standings <- data.frame(
+    team = teams, division = division, conference = conference,
+    wins = wins, losses = games - wins - ties, ties = ties,
+    win_pct = win_pct,
+    division_pct = rowSums(W * e$same_div) /
+      rowSums(e$G * e$same_div),
+    conference_pct = rowSums(W * e$same_conf) /
+      rowSums(e$G * e$same_conf),
+    strength_of_victory = drop(W_win %*% win_pct) / pmax(wins, 1),
+    sos = drop(e$G %*% win_pct) / games,
+    point_diff = drop(e$incidence %*% margin)
+  )
+  stopifnot(all(standings$wins + standings$losses + standings$ties == 17),
+            sum(wins) + sum(ties)/2 == nrow(e$schedule),
+            sum(wins) == sum(standings$losses),
+            abs(sum(standings$point_diff)) < 1e-8)
+  list(standings = standings, W = W)
+}
+```
+
+```{r playoff-seeding, echo=show_helpers}
+get_playoff_seeds <- function(reg, e) {
+  s <- reg$standings
+  W <- reg$W
+  G <- e$G
+  division_rank <- integer(n_teams)
+
+  break_tie <- function(ids, divisional) {
+    if (length(ids) == 1L) return(ids[1])
+    criteria <- list()
+    g <- G[ids, ids, drop = FALSE]
+    w <- W[ids, ids, drop = FALSE]
+    h2h <- rowSums(g)
+    if (divisional || length(ids) == 2L) {
+      if (all(h2h > 0)) criteria <- c(criteria, list(rowSums(w)/h2h))
+    } else {
+      # Multi-team sweep: won against every other team, or lost to all.
+      sweep <- g > 0 & w == g
+      diag(sweep) <- TRUE
+      if (any(rowSums(sweep) == length(ids)))
+        return(ids[which(rowSums(sweep) == length(ids))[1]])
+      lost_all <- colSums(sweep) == length(ids)
+      if (any(lost_all)) return(break_tie(ids[!lost_all], divisional))
+    }
+
+    common <- which(colSums(G[ids, , drop = FALSE] > 0) == length(ids))
+    common_games <- rowSums(G[ids, common, drop = FALSE])
+    min_games <- if (divisional) 1L else 4L
+    common_pct <- if (all(common_games >= min_games)) {
+      rowSums(W[ids, common, drop = FALSE]) / common_games
+    } else NULL
+
+    if (divisional) {
+      criteria <- c(criteria, list(s$division_pct[ids], common_pct,
+                                    s$conference_pct[ids]))
+    } else {
+      criteria <- c(criteria, list(s$conference_pct[ids], common_pct))
+    }
+    criteria <- c(criteria, list(s$strength_of_victory[ids], s$sos[ids],
+                                  s$point_diff[ids]))
+    for (v in criteria) {
+      if (is.null(v) || any(!is.finite(v))) next
+      best <- ids[abs(v - max(v)) < 1e-10]
+      if (length(best) < length(ids)) return(break_tie(best, divisional))
+    }
+    # sample.int avoids R's sample(single_integer, 1) behavior.
+    ids[sample.int(length(ids), 1L)]
+  }
+
+  rank_teams <- function(ids, k = length(ids), divisional = FALSE) {
+    stopifnot(length(ids) >= k)
+    ranked <- integer(k)
+    for (i in seq_len(k)) {
+      tied <- ids[abs(s$win_pct[ids] - max(s$win_pct[ids])) < 1e-10]
+      # Retain the best ranked eligible club from each division.
+      if (!divisional) {
+        tied <- tied[order(division_rank[tied])]
+        tied <- tied[!duplicated(division[tied])]
+      }
+      best <- break_tie(tied, divisional)
+      ranked[i] <- best
+      ids <- setdiff(ids, best)
+    }
+    ranked
+  }
+
+  division_winners <- integer(0)
+  for (d in names(divisions)) {
+    ranked <- rank_teams(which(division == d), divisional = TRUE)
+    division_rank[ranked] <- seq_along(ranked)
+    division_winners <- c(division_winners, ranked[1])
+  }
+  seed_conference <- function(conf) {
+    ids <- which(conference == conf)
+    champs <- intersect(ids, division_winners)
+    wild <- setdiff(ids, champs)
+    c(rank_teams(champs, 4L), rank_teams(wild, 3L))
+  }
+  afc <- seed_conference("AFC")
+  nfc <- seed_conference("NFC")
+  stopifnot(length(unique(c(afc, nfc))) == 14L,
+            all(conference[afc] == "AFC"), all(conference[nfc] == "NFC"),
+            setequal(c(afc[1:4], nfc[1:4]), division_winners))
+  list(AFC = afc, NFC = nfc, division_winners = division_winners)
+}
+```
+
+```{r playoff-simulation, echo=show_helpers}
+simulate_playoff_game <- function(home, away, e, neutral = FALSE) {
+  stopifnot(home != away)
+  mu <- e$mu[home, away]
+  error <- sample(e$residuals, 1L)
+  if (neutral) {
+    mu <- mu - e$home_adv
+    # Symmetrize noise so the arbitrary home designation is irrelevant.
+    error <- error * sample(c(-1, 1), 1L)
+  }
+  margin <- mu + error
+  if (margin > 0) return(home)
+  if (margin < 0) return(away)
+  c(home, away)[sample.int(2L, 1L)]
+}
+
+simulate_conference <- function(seeds, e) {
+  # Return both game records and the winning seed.
+  play_seed <- function(i, j) {
+    h <- min(i, j)
+    a <- max(i, j)
+    winner <- simulate_playoff_game(seeds[h], seeds[a], e)
+    c(home = h, away = a, winner = match(winner, seeds))
+  }
+  wc <- rbind(play_seed(2, 7), play_seed(3, 6), play_seed(4, 5))
+  remaining <- sort(c(1L, wc[, "winner"]))
+  div <- rbind(play_seed(remaining[1], remaining[4]),
+               play_seed(remaining[2], remaining[3]))
+  final <- play_seed(div[1, "winner"], div[2, "winner"])
+  bracket <- rbind(wc, div, final)
+  bracket[] <- seeds[as.vector(bracket)]
+  list(divisional = seeds[remaining],
+       conf_finalists = seeds[div[, "winner"]],
+       champion = seeds[final["winner"]], bracket = bracket)
+}
+
+simulate_full_season <- function(e) {
+  reg <- simulate_regular_season(e)
+  seeds <- get_playoff_seeds(reg, e)
+  afc <- simulate_conference(seeds$AFC, e)
+  nfc <- simulate_conference(seeds$NFC, e)
+  finalists <- c(afc$champion, nfc$champion)
+  champion <- simulate_playoff_game(finalists[1], finalists[2], e,
+                                    neutral = TRUE)
+  list(standings = reg$standings, seeds = seeds,
+       wins = reg$standings$wins, ties = reg$standings$ties,
+       playoff_teams = c(seeds$AFC, seeds$NFC),
+       division_winners = seeds$division_winners,
+       first_seeds = c(seeds$AFC[1], seeds$NFC[1]),
+       divisional = c(afc$divisional, nfc$divisional),
+       conf_finalists = c(afc$conf_finalists, nfc$conf_finalists),
+       finalists = finalists, champion = champion,
+       bracket = rbind(afc$bracket, nfc$bracket,
+         c(home = finalists[1], away = finalists[2], winner = champion)))
+}
+```
+
+## Simulation engine
+
+For $B$ simulated seasons, a team's championship probability is $C_i/B$, where $C_i$ counts championships. Store expected wins, central 90% simulated win ranges and probabilities for every playoff stage. The Monte Carlo standard error does not measure model uncertainty.
+
+```{r monte-carlo, cache=FALSE, echo=show_helpers}
+run_monte_carlo <- function(e, B = 10000L) {
+  stopifnot(B >= 1L)
+  win_draws <- matrix(0, B, n_teams, dimnames = list(NULL, teams))
+  ties_sum <- numeric(n_teams)
+  counts <- matrix(0, n_teams, 7L, dimnames = list(teams,
+    c("division", "playoff", "first_seed", "divisional",
+      "conf_final", "superbowl", "championship")))
+
+  for (b in seq_len(B)) {
+    result <- simulate_full_season(e)
+    win_draws[b, ] <- result$wins
+    ties_sum <- ties_sum + result$ties
+    events <- list(result$division_winners, result$playoff_teams,
+                   result$first_seeds, result$divisional,
+                   result$conf_finalists, result$finalists, result$champion)
+    for (j in seq_along(events)) {
+      counts[events[[j]], j] <- counts[events[[j]], j] + 1
+    }
+  }
+
+  stopifnot(all(colSums(counts) == B * c(8, 14, 2, 8, 4, 2, 1)),
+            all(counts >= 0 & counts <= B),
+            all(counts[, "championship"] <= counts[, "superbowl"]),
+            all(counts[, "superbowl"] <= counts[, "conf_final"]),
+            all(counts[, "conf_final"] <= counts[, "divisional"]),
+            all(counts[, "divisional"] <= counts[, "playoff"]),
+            all(counts[, "first_seed"] <= counts[, "division"]),
+            all(counts[, "division"] <= counts[, "playoff"]))
+
+  probs <- counts / B
+  results <- data.frame(
+    team = teams, conference = conference, division = division,
+    expected_wins = colMeans(win_draws), expected_ties = ties_sum / B,
+    wins_p05 = apply(win_draws, 2, quantile, probs = 0.05, type = 1),
+    wins_p95 = apply(win_draws, 2, quantile, probs = 0.95, type = 1),
+    division_prob = probs[, "division"],
+    playoff_prob = probs[, "playoff"],
+    first_seed_prob = probs[, "first_seed"],
+    divisional_prob = probs[, "divisional"],
+    conference_final_prob = probs[, "conf_final"],
+    superbowl_prob = probs[, "superbowl"],
+    championship_prob = probs[, "championship"],
+    championship_mcse = sqrt(probs[, "championship"] *
+      (1 - probs[, "championship"]) / B),
+    row.names = NULL) %>% arrange(desc(championship_prob), team)
+  stopifnot(abs(sum(results$championship_prob) - 1) < 1e-8,
+            abs(sum(results$playoff_prob) - 14) < 1e-8)
+  list(results = results, win_draws = win_draws)
+}
+```
+
+```{r simulation-mode}
+simulation_mode <- if (use_actual) "conditional" else "preseason"
+run_dynamic <- TRUE
+B_dynamic <- B
+B_dynamic_backtest <- min(B_backtest, 1000L)
+```
+
+## Dynamic strength and QB simulation
+
+Each simulated season updates Elo and rolling margins/wins using its own outcomes. Draw an initial centered Elo shock with an estimated historical scale; compare against a no-shock version in backtesting. A Bernoulli draw determines decisive winners, a historical tie rate handles regular-season ties, and a truncated normal generates signed margins. Use frozen preseason QB profiles only; future EPA, QB changes and injuries are not supplied as observations.
+
+```{r dynamic-uncertainty, echo=show_helpers}
+dyn_tau_estimate <- function(train_end) {
+  d <- ext_predictions %>% filter(season <= train_end)
+  if (nrow(d) == 0L) return(0)
+  r <- d$home_win - d$Elo_Preseason
+  info <- d$Elo_Preseason * (1 - d$Elo_Preseason)
+  z <- bind_rows(data.frame(season = d$season, team = d$home_team, r = r, info = info),
+                 data.frame(season = d$season, team = d$away_team, r = -r, info = info)) %>%
+    group_by(season, team) %>% summarise(U = sum(r), I = sum(info), .groups = "drop")
+  stopifnot(all(z$I > 0))
+  sqrt(max(0, mean((z$U/z$I)^2 - 1/z$I))) * 400/log(10)
+}
+dyn_prepare <- function(base, fit, use_shock = TRUE) {
+  year <- base$year
+  stopifnot(fit$train_end == year - 1L)
+  schedule <- base$schedule
+  stopifnot(all(is.finite(schedule$home_rest)), all(is.finite(schedule$away_rest)))
+  # Precompute lagged PC differences for every possible pairing.
+  m <- expand.grid(home_team = teams, away_team = teams, stringsAsFactors = FALSE) %>%
+    filter(home_team != away_team) %>% mutate(season = year) %>%
+    add_raw_diffs() %>% add_predictive_pcs(fit$pca, fit$k)
+  pcs <- paste0("pcdiff_", seq_len(fit$k))
+  stat <- matrix(0, n_teams^2, fit$k, dimnames = list(NULL, pcs))
+  idx <- match(m$home_team, teams) + (match(m$away_team, teams) - 1L)*n_teams
+  stat[idx, ] <- as.matrix(m[, pcs, drop = FALSE])
+  rating <- dyn_paths[[fit$id]]$start[[as.character(year)]]
+  stopifnot(length(rating) == n_teams, all(is.finite(rating)),
+            identical(names(rating), teams))
+  base$dyn <- list(fit = fit, static = stat, rating = rating,
+    initial = dyn_init_state(year, rating),
+    tau = if (use_shock) dyn_tau_estimate(fit$train_end) else 0,
+    groups = dyn_week_groups(schedule),
+    h = match(schedule$home_team, teams), a = match(schedule$away_team, teams),
+    field = as.integer(schedule$location == "Home"),
+    rest = schedule$home_rest - schedule$away_rest)
+  base
+}
+dyn_x <- function(e, s, h, a, field, rest) {
+  idx <- h + (a - 1L)*n_teams
+  cbind(home_field = field, e$dyn$static[idx, , drop = FALSE],
+        dyn_elo = (s$rating[h] - s$rating[a])/400,
+        dyn_roll_features(s, h, a, rest))
+}
+```
+
+```{r dynamic-game-generator}
+dyn_draw_margin <- function(e, x, allow_tie = TRUE) {
+  fit <- e$dyn$fit; n <- nrow(x)
+  p <- plogis(dyn_eta(fit$score, x))
+  home <- runif(n) < p
+  mu <- dyn_eta(fit$margin, x); sig <- fit$margin$sigma
+  # Draw positive magnitude from N(sign*mu, sig^2) conditional on > 0.
+  # Survival-function form avoids subtracting numbers near one.
+  sign <- ifelse(home, 1, -1); z <- sign*mu
+  tail <- pnorm(0, mean = z, sd = sig, lower.tail = FALSE, log.p = TRUE)
+  mag <- qnorm(log(runif(n)) + tail, mean = z, sd = sig,
+               lower.tail = FALSE, log.p = TRUE)
+  # Extreme numerical fallback uses observed decisive margin magnitudes.
+  bad <- !is.finite(mag) | mag <= 0
+  if (any(bad)) mag[bad] <- sample(fit$abs_margins, sum(bad), replace = TRUE)
+  margin <- sign * pmax(1, round(mag))
+  if (allow_tie) margin[runif(n) < fit$tie_rate] <- 0
+  margin
+}
+dyn_update_state <- function(e, s, h, a, field, margin) {
+  s$rating <- dyn_elo_update(s$rating, h, a, field, margin, e$dyn$fit$setting)
+  dyn_update_roll(s, h, a, margin)
+}
+dyn_sim_regular <- function(e) {
+  s <- e$dyn$initial
+  shock <- rnorm(n_teams, 0, e$dyn$tau)
+  s$rating <- s$rating + shock - mean(shock)
+  margins <- numeric(length(e$game_mu))
+  for (idx in e$dyn$groups) {
+    h <- e$dyn$h[idx]; a <- e$dyn$a[idx]; field <- e$dyn$field[idx]
+    x <- dyn_x(e, s, h, a, field, e$dyn$rest[idx])
+    m <- dyn_draw_margin(e, x)
+    fixed <- e$fixed[idx]
+    m[fixed] <- e$actual_margin[idx][fixed]
+    margins[idx] <- m
+    s <- dyn_update_state(e, s, h, a, field, m)
+  }
+  # Use existing standings code with the already simulated signed margins.
+  draw <- e; draw$game_mu <- margins; draw$residuals <- c(0, 0); draw$tie_cutoff <- -1
+  list(reg = simulate_regular_season(draw), state = s)
+}
+```
+
+```{r dynamic-playoff-engine, echo=show_helpers}
+dyn_full_season <- function(e) {
+  reg <- dyn_sim_regular(e)
+  state <- reg$state
+  seeds <- get_playoff_seeds(reg$reg, e)
+  # The existing conference bracket calls this local game generator.
+  playoff_game <- function(home, away, e, neutral = FALSE) {
+    field <- as.integer(!neutral)
+    x <- dyn_x(e, state, home, away, field, rest = 0)
+    m <- dyn_draw_margin(e, x, allow_tie = FALSE)
+    state <<- dyn_update_state(e, state, home, away, field, m)
+    if (m > 0) home else away
+  }
+  env <- new.env(parent = environment(simulate_conference))
+  env$simulate_playoff_game <- playoff_game
+  bracket <- simulate_conference
+  environment(bracket) <- env
+  afc <- bracket(seeds$AFC, e); nfc <- bracket(seeds$NFC, e)
+  finalists <- c(afc$champion, nfc$champion)
+  champion <- playoff_game(finalists[1], finalists[2], e, neutral = TRUE)
+  s <- reg$reg$standings
+  list(standings = s, seeds = seeds, wins = s$wins, ties = s$ties,
+    playoff_teams = c(seeds$AFC, seeds$NFC), division_winners = seeds$division_winners,
+    first_seeds = c(seeds$AFC[1], seeds$NFC[1]),
+    divisional = c(afc$divisional, nfc$divisional),
+    conf_finalists = c(afc$conf_finalists, nfc$conf_finalists),
+    finalists = finalists, champion = champion,
+    bracket = rbind(afc$bracket, nfc$bracket,
+      c(home = finalists[1], away = finalists[2], winner = champion)))
+}
+dyn_run_mc <- function(e, B) {
+  env <- new.env(parent = environment(run_monte_carlo))
+  env$simulate_full_season <- dyn_full_season
+  runner <- run_monte_carlo; environment(runner) <- env
+  runner(e, B)
+}
+```
+
+```{r dynamic-forecast, cache=FALSE}
+dyn_forecast_fit <- dyn_fit_model(target_season - 1L)
+dyn_engine <- dyn_prepare(engine, dyn_forecast_fit, use_shock = TRUE)
+cat("\n\nDynamic Elo settings: K =", dyn_forecast_fit$setting$K,
+    "; H =", dyn_forecast_fit$setting$H,
+    "; carry =", dyn_forecast_fit$setting$carry, "\n\n")
+cat("Estimated initial Elo shock SD:", round(dyn_engine$dyn$tau, 2), "\n\n")
+if (run_dynamic) {
+  set.seed(6271)
+  dyn_example <- dyn_full_season(dyn_engine)
+  stopifnot(nrow(dyn_example$bracket) == 13L,
+            length(unique(dyn_example$playoff_teams)) == 14L,
+            length(dyn_example$champion) == 1L)
+  set.seed(6272)
+  dyn_mc <- dyn_run_mc(dyn_engine, B_dynamic)
+  dyn_results <- dyn_mc$results
+  dyn_prefix <- paste0("NFL_", target_season, "_", simulation_mode, "_Dynamic")
+  write.csv(dyn_results, paste0(dyn_prefix, "_Simulation_Results.csv"), row.names = FALSE)
+  write.csv(dyn_mc$win_draws, paste0(dyn_prefix, "_Win_Draws.csv"), row.names = FALSE)
+}
+```
+
+```{r qb-simulation-engine, echo=show_helpers}
+qb_prepare_engine <- function(base_engine, fit, use_shock = TRUE) {
+  f <- fit$base
+  f$score <- fit$frozen
+  f$margin <- fit$frozen_margin
+  e <- dyn_prepare(base_engine, f, use_shock = use_shock)
+  pre <- qb_preseason[[as.character(e$year)]]$features
+  # Same column-major matchup ordering as dyn_x(): h + (a-1)*n_teams.
+  h <- rep(seq_len(n_teams), times = n_teams)
+  a <- rep(seq_len(n_teams), each = n_teams)
+  q <- qb_diff_matrix(pre, h, a, "qb_pre_")
+  stopifnot(nrow(q) == nrow(e$dyn$static), all(is.finite(q)),
+            identical(colnames(q), qb_pre_vars))
+  for (j in seq_len(ncol(q))) {
+    mat <- matrix(q[, j], n_teams, n_teams)
+    stopifnot(max(abs(mat + t(mat))) < 1e-10)
+  }
+  # dyn_x() already reads every column of e$dyn$static; old functions unchanged.
+  e$dyn$static <- cbind(e$dyn$static, q)
+  x <- dyn_x(e, e$dyn$initial, 1L, 2L, field = 0L, rest = 0)
+  xr <- dyn_x(e, e$dyn$initial, 2L, 1L, field = 0L, rest = 0)
+  stopifnot(all(f$score$vars %in% colnames(x)), all(f$margin$vars %in% colnames(x)),
+            abs(dyn_eta(f$score, x) + dyn_eta(f$score, xr)) < 1e-8)
+  e
+}
+```
+
+```{r qb-forecast-run}
+run_qb_simulation <- run_dynamic
+B_qb <- B_dynamic
+B_qb_backtest <- B_dynamic_backtest
+qb_forecast_fit <- qb_fit_models(dyn_forecast_fit)
+qb_forecast_engine <- qb_prepare_engine(engine, qb_forecast_fit, use_shock = TRUE)
+if (run_qb_simulation) {
+  set.seed(6271)
+  qb_example <- dyn_full_season(qb_forecast_engine)
+  stopifnot(nrow(qb_example$bracket) == 13L,
+            length(unique(qb_example$playoff_teams)) == 14L)
+  set.seed(6272)
+  qb_mc <- dyn_run_mc(qb_forecast_engine, B_qb)
+  qb_results <- qb_mc$results
+  qb_prefix <- paste0("NFL_", target_season, "_", simulation_mode, "_QB_Frozen")
+  write.csv(qb_results, paste0(qb_prefix, "_Simulation_Results.csv"), row.names = FALSE)
+  write.csv(qb_mc$win_draws, paste0(qb_prefix, "_Win_Draws.csv"), row.names = FALSE)
+  qb_champ_compare <- dyn_results %>% select(team, team_wins = expected_wins,
+      team_playoff = playoff_prob, team_champion = championship_prob) %>%
+    left_join(qb_results %>% select(team, qb_wins = expected_wins,
+      qb_playoff = playoff_prob, qb_champion = championship_prob), by = "team") %>%
+    arrange(desc(qb_champion))
+  stopifnot(nrow(qb_champ_compare) == 32L, !anyNA(qb_champ_compare))
+  write.csv(qb_champ_compare, paste0(qb_prefix, "_Comparison.csv"), row.names = FALSE)
+}
+```
+
+## 2026 championship forecast
+
+The table shows the ten teams with the highest QB-enhanced championship probabilities; the exported CSV contains all 32 teams and all playoff-stage probabilities. These are model-based season forecasts, not live predictions or guaranteed outcomes.
+
+```{r qb-championship-table, echo=FALSE, results="asis"}
+if (run_qb_simulation) {
+  print(knitr::kable(qb_results %>% slice_head(n = 10) %>%
+    transmute(Team = team, Wins = round(expected_wins, 2),
+      `90% win range` = paste(wins_p05, wins_p95, sep = "-"),
+      Playoffs = scales::percent(playoff_prob, accuracy = 0.1),
+      `Super Bowl` = scales::percent(superbowl_prob, accuracy = 0.1),
+      Champion = scales::percent(championship_prob, accuracy = 0.1)),
+    caption = "QB-enhanced season forecast: top ten teams"))
+  cat("\n\n")
+}
+```
+
+```{r qb-championship-plot, fig.width=8, fig.height=8, echo=show_helpers}
+if (run_qb_simulation) {
+  q <- bind_rows(dyn_results %>% transmute(team, Probability = championship_prob,
+    Model = "Dynamic score"), qb_results %>% transmute(team, Probability = championship_prob,
+    Model = "Dynamic score + frozen QB"))
+  q$team <- factor(q$team, levels = rev(qb_results$team))
+  print(ggplot(q, aes(team, Probability, fill = Model)) +
+    geom_col(position = "dodge") + coord_flip() +
+    scale_y_continuous(labels = scales::label_percent()) +
+    labs(title = paste(target_season, "championship probability with QB features"),
+         subtitle = paste(simulation_mode, "| fixed preseason QB proxy"),
+         x = NULL, y = "Championship probability") + theme_minimal() +
+    theme(legend.position = "bottom"))
+}
+```
+
+# Historical full-season backtesting
+
+Simulate 2023-2025 from before Week 1, using only prior-season information. Compare the original PCA margin model, equal-team reference, dynamic models with and without the initial strength shock, and the QB-enhanced dynamic model. Evaluate expected wins (MAE and RMSE), playoff Brier score and multiclass champion Brier score. The three-season sample is small.
+
+```{r dynamic-season-backtests, cache=FALSE, echo=show_helpers}
+if (run_backtest && run_dynamic) {
+  dyn_backtest_rows <- list(); dyn_backtest_details <- list()
+  for (yr in 2023:2025) {
+    actual_schedule <- get_schedule(yr)
+    stopifnot(sum(actual_schedule$game_type == "REG") == 272L)
+    set.seed(6300 + yr)
+    original_fit <- fit_lagged_model(yr - 1L)
+    base <- prepare_season(actual_schedule, original_fit, keep_actual = FALSE)
+    fit <- dyn_fits[[as.character(yr)]]
+    es <- dyn_prepare(base, fit, use_shock = TRUE)
+    en <- dyn_prepare(base, fit, use_shock = FALSE)
+    postseason <- actual_schedule %>% filter(game_type %in% c("WC", "DIV", "CON", "SB"),
+                                              !is.na(home_score), !is.na(away_score))
+    participants <- unique(c(postseason$home_team, postseason$away_team))
+    sb <- postseason %>% filter(game_type == "SB")
+    stopifnot(nrow(postseason) == 13L, length(participants) == 14L, nrow(sb) == 1L)
+    champion <- if (sb$home_score > sb$away_score) sb$home_team else sb$away_team
+    truth <- team_records %>% filter(season == yr) %>% select(team, actual_wins = wins) %>%
+      mutate(actual_playoff = as.integer(team %in% participants),
+             actual_champion = as.integer(team == champion))
+    # Identical simulation counts across engines; separate fixed seeds.
+    set.seed(6400 + yr); old <- run_monte_carlo(base, B_dynamic_backtest)$results
+    set.seed(6500 + yr); no_shock <- dyn_run_mc(en, B_dynamic_backtest)$results
+    set.seed(6600 + yr); shock <- dyn_run_mc(es, B_dynamic_backtest)$results
+    equal <- data.frame(team = teams, expected_wins = 17*(1-fit$tie_rate)/2,
+      playoff_prob = 14/32, championship_prob = 1/32)
+    all_results <- list(Equal = equal, Original_PCA = old,
+                        Dynamic_No_Shock = no_shock, Dynamic_Shock = shock)
+    for (name in names(all_results)) {
+      z <- all_results[[name]] %>% select(team, expected_wins, playoff_prob, championship_prob) %>%
+        left_join(truth, by = "team")
+      stopifnot(nrow(z) == n_teams, !anyNA(z))
+      dyn_backtest_rows[[length(dyn_backtest_rows) + 1L]] <- data.frame(
+        Season = yr, Model = name, Wins_MAE = mean(abs(z$expected_wins-z$actual_wins)),
+        Wins_RMSE = sqrt(mean((z$expected_wins-z$actual_wins)^2)),
+        Playoff_Brier = mean((z$playoff_prob-z$actual_playoff)^2),
+        Champion_Brier = sum((z$championship_prob-z$actual_champion)^2),
+        Actual_Champion_Prob = z$championship_prob[z$actual_champion == 1L],
+        Elo_Shock_SD = if (name == "Dynamic_Shock") es$dyn$tau else 0)
+      dyn_backtest_details[[length(dyn_backtest_details) + 1L]] <-
+        mutate(z, Season = yr, Model = name)
+    }
+  }
+  dyn_season_metrics <- bind_rows(dyn_backtest_rows)
+  dyn_season_details <- bind_rows(dyn_backtest_details)
+  dyn_season_pooled <- dyn_season_details %>% group_by(Model) %>%
+    summarise(Wins_MAE = mean(abs(expected_wins-actual_wins)),
+      Wins_RMSE = sqrt(mean((expected_wins-actual_wins)^2)),
+      Playoff_Brier = mean((playoff_prob-actual_playoff)^2),
+      .groups = "drop") %>%
+    left_join(dyn_season_metrics %>% group_by(Model) %>%
+      summarise(Mean_Champion_Brier = mean(Champion_Brier),
+                Mean_Actual_Champion_Prob = mean(Actual_Champion_Prob), .groups = "drop"),
+      by = "Model") %>% arrange(Playoff_Brier)
+  write.csv(dyn_season_metrics, "NFL_Dynamic_Season_Backtest_By_Year.csv", row.names = FALSE)
+  write.csv(dyn_season_details, "NFL_Dynamic_Season_Backtest_Team_Results.csv", row.names = FALSE)
+  write.csv(dyn_season_pooled, "NFL_Dynamic_Season_Backtest_Comparison.csv", row.names = FALSE)
+}
+```
+
+```{r qb-season-backtest, cache=FALSE, results="asis", echo=show_helpers}
+if (run_backtest && run_qb_simulation) {
+  qb_backtest_details <- bind_rows(lapply(2023:2025, function(yr) {
+    actual_schedule <- get_schedule(yr)
+    set.seed(6300 + yr)
+    base <- prepare_season(actual_schedule, fit_lagged_model(yr - 1L), keep_actual = FALSE)
+    e <- qb_prepare_engine(base, qb_fits[[as.character(yr)]], use_shock = TRUE)
+    # Same shock specification and number of trials as the original dynamic backtest.
+    set.seed(6600 + yr)
+    r <- dyn_run_mc(e, B_qb_backtest)$results
+    truth <- dyn_season_details %>% filter(Season == yr, Model == "Dynamic_Shock") %>%
+      select(team, actual_wins, actual_playoff, actual_champion)
+    z <- r %>% select(team, expected_wins, playoff_prob, championship_prob) %>%
+      left_join(truth, by = "team")
+    stopifnot(nrow(z) == n_teams, !anyNA(z), sum(z$actual_champion) == 1L)
+    mutate(z, Season = yr, Model = "Dynamic_Frozen_QB")
+  }))
+  qb_full_details <- bind_rows(dyn_season_details %>% filter(Model %in%
+    c("Equal", "Original_PCA", "Dynamic_No_Shock", "Dynamic_Shock")), qb_backtest_details)
+  qb_full_metrics <- qb_full_details %>% group_by(Season, Model) %>%
+    summarise(Wins_MAE = mean(abs(expected_wins - actual_wins)),
+      Wins_RMSE = sqrt(mean((expected_wins - actual_wins)^2)),
+      Playoff_Brier = mean((playoff_prob - actual_playoff)^2),
+      Champion_Brier = sum((championship_prob - actual_champion)^2),
+      Actual_Champion_Prob = sum(championship_prob * actual_champion), .groups = "drop")
+  qb_full_pooled <- qb_full_details %>% group_by(Model) %>%
+    summarise(Wins_MAE = mean(abs(expected_wins - actual_wins)),
+      Wins_RMSE = sqrt(mean((expected_wins - actual_wins)^2)),
+      Playoff_Brier = mean((playoff_prob - actual_playoff)^2), .groups = "drop") %>%
+    left_join(qb_full_metrics %>% group_by(Model) %>% summarise(
+      Champion_Brier = mean(Champion_Brier),
+      Actual_Champion_Prob = mean(Actual_Champion_Prob), .groups = "drop"), by = "Model") %>%
+    arrange(Playoff_Brier)
+  write.csv(qb_full_metrics, "NFL_QB_Season_Backtest_By_Year.csv", row.names = FALSE)
+  write.csv(qb_full_details, "NFL_QB_Season_Backtest_Team_Results.csv", row.names = FALSE)
+  write.csv(qb_full_pooled, "NFL_QB_Season_Backtest_Comparison.csv", row.names = FALSE)
+  print(knitr::kable(qb_full_pooled, digits = 4,
+    col.names = c("Model", "MAE", "RMSE", "Playoff Brier",
+                  "Champ. Brier", "Actual champ. p"),
+    caption = "2023-2025 full-season model comparison"))
+  cat("\n\n")
+}
+```
+
+```{r qb-season-backtest-plot, fig.width=8, fig.height=5, echo=show_helpers}
+if (run_backtest && run_qb_simulation) {
+  print(ggplot(qb_full_metrics, aes(Season, Playoff_Brier, color = Model, group = Model)) +
+    geom_line() + geom_point(size = 2) + scale_x_continuous(breaks = 2023:2025) +
+    labs(title = "Preseason QB model: playoff probability backtest",
+         subtitle = "All states updated only from simulated games", y = "Playoff Brier score") +
+    theme_minimal() + theme(legend.position = "bottom") +
+    guides(color = guide_legend(ncol = 2)))
+}
+```
+
+# Conclusion
+
+The 18-feature PCA retains `r k18` components explaining `r sprintf("%.2f%%", var18$Cumulative_pct[k18])` of variance, while t-SNE provides a complementary descriptive view. Weekly rolling-origin accuracy reaches `r sprintf("%.2f%%", 100 * max(qb_pooled$Accuracy))`, and adding weekly QB information to the dynamic score model changes Brier score from `r sprintf("%.4f", qb_pooled$Brier[qb_pooled$Model == "Dynamic_Score"])` to `r sprintf("%.4f", qb_pooled$Brier[qb_pooled$Model == "QB_Weekly_Score"])`. The QB-enhanced preseason simulator `r if (run_backtest && run_qb_simulation) sprintf("achieves a playoff Brier score of %.4f versus %.4f for the equal-team reference in the 2023-2025 backtests", qb_full_pooled$Playoff_Brier[qb_full_pooled$Model == "Dynamic_Frozen_QB"], qb_full_pooled$Playoff_Brier[qb_full_pooled$Model == "Equal"]) else "is evaluated separately from weekly forecasting"` and `r if (run_qb_simulation) sprintf("ranks %s first for the %d championship at %s", qb_results$team[1], target_season, scales::percent(qb_results$championship_prob[1], accuracy = 0.1)) else "produces model-based championship probabilities when enabled"`. These results are exploratory given the limited backtest seasons, approximate QB proxies, unmodeled injuries and roster changes, and simplified tiebreakers.
+
+# References
+
+- NFL. [2026 NFL Schedule Announced](https://media.nfl.com/football-information/2026/news/2026-nfl-schedule-announced).
+- NFL. [NFL Tiebreaking Procedures](https://www.nfl.com/standings/tie-breaking-procedures).
+- nflverse. [Schedule data dictionary](https://nflreadr.nflverse.com/articles/dictionary_schedules.html) and [load_schedules](https://nflreadr.nflverse.com/reference/load_schedules.html).
+
+- nflverse. [Play-by-play data loader](https://nflreadr.nflverse.com/reference/load_pbp.html) and [play-by-play data dictionary](https://nflreadr.nflverse.com/articles/dictionary_pbp.html).
+- Pro-Football-Reference. [2015 season game table](https://www.pro-football-reference.com/years/2015/games.htm) (supplied historical exports; scores checked against nflverse).
+
+- nflverse. [Weekly player statistics loader](https://nflreadr.nflverse.com/reference/load_player_stats.html) and [player statistics data dictionary](https://nflreadr.nflverse.com/articles/dictionary_player_stats.html).
+- nflfastR. [NFL statistics variables and historical field-name changes](https://nflfastr.com/articles/stats_variables.html).
