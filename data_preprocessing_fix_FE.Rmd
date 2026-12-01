@@ -882,3 +882,281 @@ readr::write_csv(test_data, file.path(processed_dir, "test_2026.csv"))
 
 list.files(processed_dir)
 ```
+
+# Dimensionality reduction for game prediction
+
+The four team statistics in the earlier analysis now appear on both sides of a matchup. We fit each reduction to one row per team-season so that the number of games a team plays does not change its weight. The same fit scores the home and away teams. For example, a 2025 game uses both teams' 2024 statistics.
+
+## Linear dimensionality reduction
+
+The inputs are offensive EPA per play, defensive EPA allowed per play, the standard deviation of game point differentials, and strength of schedule (opponents' mean win percentage). Lower defensive EPA means fewer expected points allowed. Lower point differential SD means more consistent margins. The team's own win percentage from the standings is used to color the plots.
+
+```{r reduction-profiles}
+profile_features <- c("off_epa", "def_epa", "consistency_sd", "sos")
+feature_labels <- c(off_epa = "Offensive EPA", def_epa = "Defensive EPA allowed",
+                    consistency_sd = "Point differential SD", sos = "Strength of schedule")
+
+profiles_for <- function(games) {
+  feature_seasons <- unique(games$season) - 1L
+  profiles <- team_season_features %>%
+    filter(season %in% feature_seasons) %>%
+    select(season, team, win_pct, all_of(profile_features)) %>%
+    arrange(season, team)
+  stopifnot(!anyDuplicated(profiles[c("season", "team")]),
+            all(is.finite(as.matrix(profiles[profile_features]))))
+  profiles
+}
+
+train_profiles <- profiles_for(train_data)
+validation_profiles <- profiles_for(validation_data)
+full_profiles <- profiles_for(train_full_data)
+test_profiles <- profiles_for(test_data)
+```
+
+### Variance explained and component weights
+
+The training games determine the fitting period. Each input is centered on its training mean and divided by its training standard deviation before PCA.
+
+```{r reduction-pca}
+fit_profile_pca <- function(profiles) {
+  prcomp(profiles[profile_features], center = TRUE, scale. = TRUE)
+}
+
+pca_fit <- fit_profile_pca(train_profiles)
+eigenvalues <- pca_fit$sdev^2
+variance_share <- eigenvalues / sum(eigenvalues)
+variance_table <- tibble(component = colnames(pca_fit$x), eigenvalue = eigenvalues,
+                         explained = variance_share, cumulative = cumsum(variance_share))
+targets <- c(0.70, 0.80, 0.90)
+counts <- vapply(targets, function(target) which(variance_table$cumulative >= target)[1],
+                 integer(1))
+retained_pcs <- colnames(pca_fit$x)[seq_len(counts[2])]
+
+knitr::kable(variance_table %>%
+               mutate(across(c(explained, cumulative), scales::label_percent(accuracy = 0.1))),
+             digits = 2, col.names = c("Component", "Eigenvalue", "Explained", "Cumulative"))
+knitr::kable(tibble(target = scales::percent(targets), components = counts),
+             col.names = c("Variance target", "Components needed"))
+```
+
+```{r reduction-scree, fig.width=6, fig.height=3.5}
+ggplot(variance_table, aes(component, eigenvalue, group = 1)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "#236A8B") + geom_point(colour = "#236A8B", size = 3) +
+  expand_limits(y = 0) +
+  labs(title = "Variance along each training component",
+       subtitle = "An eigenvalue of 1 equals the variance of one standardized input.",
+       x = NULL, y = "Eigenvalue") +
+  theme_minimal()
+```
+
+Among the `r nrow(train_profiles)` training team-seasons, `r sum(eigenvalues > 1)` components have eigenvalues above one. The 80% target retains `r length(retained_pcs)` components per team, accounting for `r scales::percent(variance_table$cumulative[counts[2]], accuracy = 0.1)` of training variance.
+
+```{r reduction-loadings, fig.width=7, fig.height=3.3}
+pc_correlations <- cor(train_profiles[profile_features], pca_fit$x)
+leading_pc1 <- names(which.max(abs(pc_correlations[, "PC1"])))
+loading_table <- as.data.frame(as.table(pc_correlations),
+                               responseName = "correlation")
+names(loading_table)[1:2] <- c("feature", "component")
+ggplot(loading_table, aes(component, feature, fill = correlation)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", correlation))) +
+  scale_y_discrete(labels = feature_labels) +
+  scale_fill_gradient2(low = "#599FC6", mid = "white", high = "#DF8C6B",
+                       limits = c(-1, 1)) +
+  labs(title = "Correlation of each input with the training PCs",
+       x = NULL, y = NULL, fill = "Correlation") +
+  theme_minimal()
+```
+
+The strongest association with PC1 is **`r feature_labels[[leading_pc1]]`** (correlation `r sprintf("%.2f", pc_correlations[leading_pc1, "PC1"])`). To calculate a score, multiply each standardized input by its weight in the corresponding column below and sum the four products. These weights and the training means and standard deviations also define the validation scores.
+
+```{r reduction-weights}
+knitr::kable(data.frame(Feature = unname(feature_labels[rownames(pca_fit$rotation)]),
+                        pca_fit$rotation[, 1:3]), row.names = FALSE, digits = 3,
+             caption = "Score equation weights for the first three components")
+```
+
+### Team-seasons in PCA space
+
+```{r reduction-pca-views, fig.width=7, fig.height=4.6}
+training_points <- function(coords) {
+  bind_cols(select(train_profiles, season, team, win_pct), as_tibble(coords))
+}
+
+profile_plot <- function(points, x, y, title, x_label = x, y_label = y) {
+  ggplot(points, aes(.data[[x]], .data[[y]])) +
+    geom_point(aes(fill = win_pct), shape = 21, size = 2, stroke = 0.25,
+               colour = "grey20") +
+    scale_fill_gradient2(low = "#1D4F91", mid = "#E3E4E8", high = "#B34108",
+                         midpoint = 0.5, limits = c(0, 1), labels = scales::percent) +
+    labs(title = title, x = x_label, y = y_label, fill = "Season win %") +
+    theme_minimal() + theme(legend.position = "bottom")
+}
+
+pca_points <- training_points(pca_fit$x)
+axis_labels <- sprintf("%s (%.1f%%)", variance_table$component, 100 * variance_share)
+extremes <- slice_max(pca_points, PC1^2 + PC2^2, n = 3, with_ties = FALSE)
+profile_plot(pca_points, "PC1", "PC2", "Team performance on PC1 and PC2",
+             axis_labels[1], axis_labels[2]) +
+  geom_text(data = extremes, aes(label = paste(team, season)),
+            nudge_y = 0.18, size = 3) +
+  scale_x_continuous(expand = expansion(mult = 0.12))
+profile_plot(pca_points, "PC2", "PC3", "Team performance on PC2 and PC3",
+             axis_labels[2], axis_labels[3])
+```
+
+Labels mark the three team-seasons farthest from the origin in the first view. The absolute correlation between PC1 and the win percentage from that team-season is `r round(abs(cor(pca_points$PC1, pca_points$win_pct)), 2)`. This describes the season that produced the features. The game outcome being predicted occurs the following season.
+
+```{r reduction-jaguars-example, include=FALSE}
+jax_2017 <- filter(train_profiles, team == "JAX", season == 2017L)
+jax_def_z <- (jax_2017$def_epa - pca_fit$center[["def_epa"]]) / pca_fit$scale[["def_epa"]]
+```
+
+The **2017 Jacksonville Jaguars** illustrate what a point far from the center can mean. Opposing offenses averaged `r sprintf("%.3f", jax_2017$def_epa)` EPA per play against Jacksonville, `r sprintf("%.2f", abs(jax_def_z))` standard deviations below the training mean. In football terms, the average opposing play cost the offense expected points. Jacksonville also faced opponents with an average win percentage of `r scales::percent(jax_2017$sos, accuracy = 0.1)`, compared with `r scales::percent(pca_fit$center[["sos"]], accuracy = 0.1)` across training team-seasons. Both the strong defense and the relatively easy schedule push Jacksonville toward the same end of PC1. This point supplies Jacksonville's team profile for its 2018 games.
+
+## Nonlinear dimensionality reduction
+
+Both t-SNE and UMAP use the same standardized training profiles as PCA. We keep the reference analysis's t-SNE perplexity of 24 and its UMAP settings of eight neighbors and a minimum distance of 0.10. UMAP uses a saved neighbor index so we can place a later season in the fitted coordinates.
+
+```{r reduction-nonlinear}
+standardize_profiles <- function(profiles, pca) {
+  scale(profiles[profile_features], center = pca$center, scale = pca$scale)
+}
+
+standard_train <- standardize_profiles(train_profiles, pca_fit)
+plot_seed <- 4210L
+fit_profile_tsne <- function(x, seed) {
+  set.seed(seed)
+  Rtsne::Rtsne(x, dims = 2, perplexity = 24, pca = FALSE, normalize = FALSE,
+               max_iter = 1000, num_threads = 1)$Y
+}
+tsne_xy <- fit_profile_tsne(standard_train, plot_seed)
+colnames(tsne_xy) <- c("tSNE1", "tSNE2")
+
+fit_profile_umap <- function(x, seed = plot_seed) {
+  set.seed(seed)
+  uwot::umap(x, n_components = 2, metric = "euclidean", n_neighbors = 8,
+             min_dist = 0.10, n_epochs = 500, nn_method = "annoy", ret_model = TRUE,
+             n_threads = 1, n_sgd_threads = 1, verbose = FALSE)
+}
+umap_fit <- fit_profile_umap(standard_train)
+umap_names <- c("UMAP1", "UMAP2")
+colnames(umap_fit$embedding) <- umap_names
+```
+
+### Which view preserves local neighborhoods?
+
+For each training team-season, we find its ten closest peers by Euclidean distance in the four standardized inputs. The table reports the average percentage of those peers that remain among the ten closest in each two-dimensional view. Higher values indicate better preservation of local similarity.
+
+```{r reduction-neighbors}
+nearest_ten <- function(x) FNN::get.knn(x, k = 10)$nn.index
+original_neighbors <- nearest_ten(standard_train)
+retention <- function(coords) {
+  neighbors <- nearest_ten(coords)
+  mean(vapply(seq_len(nrow(neighbors)), function(i) {
+    mean(neighbors[i, ] %in% original_neighbors[i, ])
+  }, numeric(1)))
+}
+views <- list(PCA = pca_fit$x[, 1:2], `t-SNE` = tsne_xy, UMAP = umap_fit$embedding)
+overlap <- vapply(views, retention, numeric(1))
+knitr::kable(tibble(method = names(overlap),
+                    retained = scales::percent(overlap, accuracy = 0.1)),
+             col.names = c("Two-dimensional view", "Ten nearest peers retained"))
+```
+
+```{r reduction-nonlinear-views, fig.width=6.5, fig.height=4.5}
+profile_plot(training_points(tsne_xy), "tSNE1", "tSNE2",
+             "t-SNE neighborhoods of training team-seasons") + coord_equal()
+profile_plot(training_points(umap_fit$embedding), "UMAP1", "UMAP2",
+             "UMAP neighborhoods of training team-seasons") + coord_equal()
+```
+
+Of the ten closest peers in the original inputs, the two-dimensional PCA view keeps `r round(10 * overlap[["PCA"]], 1)` on average, t-SNE keeps `r round(10 * overlap[["t-SNE"]], 1)`, and UMAP keeps `r round(10 * overlap[["UMAP"]], 1)`. The colors show how often each team won during the feature season. Predicting future home wins requires a separate evaluation on held-out games.
+
+### Does the neighborhood comparison hold across random seeds?
+
+We repeat both methods on the same `r nrow(train_profiles)` standardized training team-seasons. Each method uses the same ten seeds (4210 through 4219), with its settings held fixed. Seed 4210 produced the maps shown above. Every run is scored against the same ten nearest peers in the original four features.
+
+```{r reduction-seed-stability}
+plotted_run <- tibble(seed = plot_seed, `t-SNE` = overlap[["t-SNE"]], UMAP = overlap[["UMAP"]])
+additional_runs <- tibble(seed = plot_seed + seq_len(9)) %>%
+  mutate(
+    `t-SNE` = map_dbl(seed, function(s) retention(fit_profile_tsne(standard_train, s))),
+    UMAP = map_dbl(seed, function(s) retention(fit_profile_umap(standard_train, s)$embedding))
+  )
+seed_results <- bind_rows(plotted_run, additional_runs)
+seed_summary <- seed_results %>%
+  pivot_longer(-seed, names_to = "method", values_to = "retained") %>%
+  group_by(method) %>%
+  summarise(minimum = min(retained), median = median(retained), maximum = max(retained),
+            .groups = "drop")
+knitr::kable(seed_summary %>%
+               mutate(across(minimum:maximum, scales::label_percent(accuracy = 0.1))),
+             col.names = c("Method", "Minimum", "Median", "Maximum"),
+             caption = "Share of the ten nearest peers retained across ten seeds")
+
+paired_gap <- 100 * (seed_results[["t-SNE"]] - seed_results$UMAP)
+```
+
+Across the `r length(paired_gap)` seeds, t-SNE retained more peers in `r sum(paired_gap > 0)` runs and UMAP retained more in `r sum(paired_gap < 0)`. The paired difference (t-SNE minus UMAP) ranged from `r sprintf("%+.1f", min(paired_gap))` to `r sprintf("%+.1f", max(paired_gap))` percentage points. This range describes sensitivity to the random seed for these training teams and settings.
+
+## Reduced features for the four game datasets
+
+Training and validation games share the training fit. For the final training and test games, we refit PCA and UMAP on the feature seasons available to the full training set, keeping the selected number of PCs. For each fit, training teams receive their fitted coordinates and held-out teams receive projections. t-SNE supplies the exploratory training plot. PCA and UMAP supply the two alternatives for scoring new games.
+
+```{r reduction-team-scores}
+score_profiles <- function(training, held_out, pca, umap) {
+  set.seed(4210)
+  new_umap <- uwot::umap_transform(standardize_profiles(held_out, pca), model = umap,
+                                  n_threads = 1, n_sgd_threads = 1, verbose = FALSE)
+  umap_coords <- rbind(umap$embedding, new_umap)
+  colnames(umap_coords) <- umap_names
+  pc_coords <- rbind(pca$x, predict(pca, newdata = held_out[profile_features]))
+  keys <- bind_rows(select(training, season, team), select(held_out, season, team))
+  stopifnot(!anyDuplicated(keys))
+  bind_cols(keys, as_tibble(pc_coords[, retained_pcs, drop = FALSE]), as_tibble(umap_coords))
+}
+
+selection_scores <- score_profiles(train_profiles, validation_profiles, pca_fit, umap_fit)
+final_pca_fit <- fit_profile_pca(full_profiles)
+final_umap_fit <- fit_profile_umap(standardize_profiles(full_profiles, final_pca_fit))
+final_scores <- score_profiles(full_profiles, test_profiles, final_pca_fit, final_umap_fit)
+```
+
+The following chunk creates two sets of game tables for use later in the R session. Each table replaces the four source statistics on each side with that team's coordinates and carries forward the standings, game context, identifiers, and outcome. For example, `pca_games$validation` contains `home_prev_PC1` and `away_prev_PC1` for each 2025 matchup. The matching UMAP table is `umap_games$validation`.
+
+```{r reduction-game-splits}
+attach_scores <- function(games, scores, components) {
+  out <- games
+  for (side in c("home", "away")) {
+    prefix <- paste0(side, "_prev_")
+    team_key <- paste0(side, "_team")
+    team_scores <- scores %>%
+      select(season, team, all_of(components)) %>%
+      mutate(season = season + 1L) %>%
+      rename_with(~ paste0(prefix, .x), all_of(components))
+    out <- out %>%
+      select(-all_of(paste0(prefix, profile_features))) %>%
+      left_join(team_scores, by = c("season", setNames("team", team_key)),
+                relationship = "many-to-one")
+    stopifnot(all(is.finite(as.matrix(out[paste0(prefix, components)]))))
+  }
+  stopifnot(identical(out$game_id, games$game_id))
+  out
+}
+
+reduced_splits <- function(components) {
+  list(train = attach_scores(train_data, selection_scores, components),
+       validation = attach_scores(validation_data, selection_scores, components),
+       train_full = attach_scores(train_full_data, final_scores, components),
+       test = attach_scores(test_data, final_scores, components))
+}
+pca_games <- reduced_splits(retained_pcs)
+umap_games <- reduced_splits(umap_names)
+
+knitr::kable(tibble(split = names(pca_games), games = vapply(pca_games, nrow, integer(1)),
+                    pca_columns = vapply(pca_games, ncol, integer(1)),
+                    umap_columns = vapply(umap_games, ncol, integer(1))),
+             col.names = c("Game split", "Games", "Columns with PCA", "Columns with UMAP"))
+```
