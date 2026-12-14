@@ -1,0 +1,743 @@
+---
+title: "Forecasting 2026 NFL regular-season wins"
+subtitle: "Gradient boosting and Bayesian additive regression trees"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float:
+      collapsed: false
+    code_folding: hide
+    self_contained: true
+    theme: flatly
+    highlight: tango
+    df_print: default
+    mathjax: null
+params:
+  rebuild_from_nflreadr: false
+  threads: 4
+---
+
+<style>
+body {font-size:16px;line-height:1.58;color:#20344a}
+h1,h2,h3 {color:#142f4b;font-weight:600;line-height:1.22}
+h1.title {font-size:35px;letter-spacing:-.7px}
+.subtitle {color:#00776f;font-size:21px;font-weight:400}
+h1:not(.title){font-size:28px;margin-top:1.5em;padding-top:.5em;border-top:2px solid #dfebee}
+h2 {font-size:22px;margin-top:1.35em}
+a {color:#006c68}
+table.table {font-size:14px;font-variant-numeric:tabular-nums;margin:15px auto 24px}
+.table>thead>tr>th {color:#143d55;background:#e9f1f4;vertical-align:bottom}
+.table>tbody>tr:nth-child(even) {background:#f7fafa}
+.table>tbody>tr>td {border-top:1px solid #dce7ea}
+caption {font-weight:600;color:#25465a}
+blockquote {background:#eef7f5;border-left:4px solid #08827a;font-size:16px}
+pre {font-size:13px}
+@media print {#TOC,.code-folding-btn,.code-folding,.code-menu {display:none!important} .toc-content{width:100%!important} tr,figure,img {break-inside:avoid} h1,h2{break-after:avoid}}
+</style>
+
+```{r setup, include=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE, error=FALSE,
+                      fig.width=9, fig.height=4.6, dpi=144, out.width="100%")
+pkgs <- c("gbm","dbarts","dplyr","ggplot2","knitr","rmarkdown","posterior")
+if (params$rebuild_from_nflreadr) pkgs <- c(pkgs,"nflreadr")
+missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing_pkgs)) stop("Install: ",paste(missing_pkgs,collapse=", "))
+suppressPackageStartupMessages(library(dplyr))
+suppressPackageStartupMessages(library(ggplot2))
+set.seed(4210)
+options(timeout=max(600, getOption("timeout")), scipen=5)
+inputs <- "nfl_tree_inputs"
+out <- if (params$rebuild_from_nflreadr) "nfl_tree_rebuilt" else "nfl_tree_results"
+dir.create(inputs,showWarnings=FALSE)
+dir.create(out,showWarnings=FALSE)
+save_csv <- function(x, file) {
+  write.csv(x,file.path(out,file),row.names=FALSE,na="")
+  invisible(x)
+}
+tab <- function(x, digits=4, ...) knitr::kable(x, digits=digits, row.names=FALSE, ...)
+fmt <- function(x, d=4) formatC(x,format="f",digits=d)
+theme_set(theme_minimal(base_size=12) +
+  theme(panel.grid.minor=element_blank(), plot.title.position="plot",
+        legend.position="top", axis.title=element_text(color="#264559")))
+pal <- c(GBM="#087b72", BART="#654aa4", Elo="#ac501c", Home="#607c8c",
+         Ridge="#306499")
+```
+
+**Forecast origin · September 8, 2026, before Week 1**  
+**Evaluation · 2021–2025 for game probabilities and 2023–2025 for team wins**
+
+Can shallow boosted trees or Bayesian additive regression trees (BART) improve on a preseason Elo rating? We use nested, expanding-window validation to tune both classifiers, estimate a tie rate from prior seasons and sum win probabilities over each team's schedule.
+
+> **Findings from the archived data.** Boosting had the lowest preseason Brier score (0.2377) across 1,355 decisive games. Both tree models picked 58.45% of winners correctly. For the primary task of predicting regular-season wins, Elo was slightly more accurate. Its mean absolute error was 2.49 wins per team, compared with 2.51 for boosting and 2.53 for BART over 2023–2025. The evidence for a difference is limited by the short backtest.
+
+[2026 forecasts](#forecasts) · [Model comparison](#comparison)
+
+# 1. Data and forecast timing
+
+The project uses 2015–2025 regular-season data. The first season initializes ratings and lagged features, so training games begin in 2016. We use the September 8 archive of the nflverse schedule, the `yuan` branch's prior-season EPA, and game box scores from `Jiamin's-Branch`. The archive predates the September 9 opener. **No 2026 scores, betting lines, player outcomes, or live team statistics enter the forecasts.** This is a retrospective preseason exercise.
+
+## Reproduce the analysis
+
+Unzip the bundle and knit `BART_Gradient_Boosting.Rmd` in RStudio, or run the commands below in its directory. The bundled inputs work offline after packages are installed. A standalone copy downloads any missing inputs from the pinned commits. The last section lists the comparison sources. Code is expandable throughout.
+
+```{r install-example, eval=FALSE, echo=TRUE, class.source='fold-show'}
+# Run once if needed
+install.packages(c("rmarkdown","knitr","dplyr","ggplot2","gbm","dbarts","posterior"))
+rmarkdown::render("BART_Gradient_Boosting.Rmd")
+# Optional online rebuild of historical schedules and play-by-play EPA
+# install.packages("nflreadr")
+# rmarkdown::render("BART_Gradient_Boosting.Rmd",
+#   params=list(rebuild_from_nflreadr=TRUE),output_file="Rebuilt.html")
+```
+
+```{r frozen-inputs}
+project <- "liamphenson/sds-4210-final-project-henson-qiu-zhong-liu"
+raw <- "https://raw.githubusercontent.com/"
+yuan <- "864c80c452a3859f35845e9bf5e3b6e87c94550e"
+jiamin <- "43cfc9b765d4cdfe02015d3523fb26e8e44b8438"
+archive <- "04cbe4f352049d7863a6819c2aa480e51b43d72f"
+sources <- data.frame(
+  file=c("games.rds","train_full_2015_2025.csv","test_2026.csv","NFL_2015_2025.csv"),
+  url=paste0(raw,c(paste0("nflverse/nfldata/",archive,"/data/games.rds"),
+       paste0(project,"/",yuan,"/data/processed/",
+              c("train_full_2015_2025.csv","test_2026.csv")),
+       paste0(project,"/",jiamin,"/Simulation/NFL_2015_2025.csv"))),
+  md5=c("122d8c2bad7743874d529da70fb21f2b","1630ecded4a90eab0d5225fe6c5ccfa5",
+        "dc48b82c83cb310a3962d449fb64092d","cdc939a3be470229bd2b83a629ca0429"))
+for (i in seq_len(nrow(sources))) {
+  dest <- file.path(inputs,sources$file[i])
+  if (!file.exists(dest)) {
+    part <- tempfile(tmpdir=inputs)
+    download.file(sources$url[i],part,mode="wb",quiet=TRUE)
+    stopifnot(tools::md5sum(part)==sources$md5[i],file.rename(part,dest))
+  }
+  if (tools::md5sum(dest)!=sources$md5[i]) stop("Snapshot mismatch: ",dest)
+}
+save_csv(sources,"input_manifest.csv")
+team_id <- function(x) {
+  recode(as.character(x), STL="LA", SL="LA", LAR="LA", OAK="LV", SD="LAC",
+         BLT="BAL", HST="HOU", ARZ="ARI", CLV="CLE", JAC="JAX", WSH="WAS")
+}
+clean_schedule <- function(x) {
+  x |> as.data.frame() |>
+    filter(game_type=="REG",season %in% 2015:2026) |>
+    transmute(game_id,season=as.integer(season),week=as.integer(week),
+              home=team_id(home_team),away=team_id(away_team),
+              home_score,away_score,field=as.integer(location=="Home"),
+              gameday=as.Date(gameday))
+}
+sched <- clean_schedule(readRDS(file.path(inputs,"games.rds")))
+future <- filter(sched,season==2026)
+stopifnot(nrow(future)==272, min(future$gameday)>as.Date("2026-09-08"),
+          all(is.na(future$home_score)),all(is.na(future$away_score)))
+hist <- filter(sched,season<=2025)
+read_input <- function(name) read.csv(file.path(inputs,name),stringsAsFactors=FALSE)
+processed <- bind_rows(read_input("train_full_2015_2025.csv"),
+                       read_input("test_2026.csv"))
+box <- read_input("NFL_2015_2025.csv") |> filter(game_type=="REG") |>
+  transmute(season,week=as.integer(week),home=team_id(home_team),away=team_id(away_team),
+            home_score,away_score,home_yards,away_yards,home_turnovers,away_turnovers)
+```
+
+## Rebuilding from nflreadr
+
+The archived `games.rds` is the schedule file that `nflreadr::load_schedules()` reads, pinned to the forecast date. The optional online path reloads completed historical games and recomputes EPA (expected points added) from pass and rush plays using the project's filter. We keep the frozen 2026 schedule even in rebuild mode. The supplied box scores are the project's Pro Football Reference exports. The rebuild writes to a separate directory so that revisions never replace the original results.
+
+```{r rebuild-epa}
+play_epa <- function(yr) {
+  pbp <- nflreadr::load_pbp(yr) |>
+    filter(season_type=="REG", !is.na(posteam), rush==1 | pass==1) |>
+    transmute(off=team_id(posteam),def=team_id(defteam),epa)
+  off <- pbp |> group_by(team=off) |>
+    summarise(off_epa=mean(epa,na.rm=TRUE),.groups="drop")
+  def <- pbp |> group_by(team=def) |>
+    summarise(def_epa=mean(epa,na.rm=TRUE),.groups="drop")
+  inner_join(off,def,by="team",relationship="one-to-one") |> mutate(season=yr)
+}
+# Convert the two prior-season columns per matchup to a single team-season.
+get_epa <- function(side) {
+  data.frame(season=processed$season-1L,team=processed[[paste0(side,"_team")]],
+             off_epa=processed[[paste0(side,"_prev_off_epa")]],
+             def_epa=processed[[paste0(side,"_prev_def_epa")]])
+}
+frozen_epa <- bind_rows(get_epa("home"),get_epa("away")) |>
+  filter(season>=2015) |> distinct()
+epa <- frozen_epa
+if (params$rebuild_from_nflreadr) {
+  hist <- clean_schedule(nflreadr::load_schedules(2015:2025)) |>
+    filter(!is.na(home_score),!is.na(away_score))
+  epa <- bind_rows(lapply(2015:2025,play_epa))
+  check <- inner_join(epa,frozen_epa,by=c("season","team"),suffix=c("",".old"))
+  stopifnot(nrow(check)==352)
+  save_csv(check,"epa_revision_check.csv")
+}
+stopifnot(nrow(epa)==352,!anyDuplicated(epa[c("season","team")]),
+          nrow(hist)==2895, nrow(box)==2895,!anyNA(hist))
+keys <- c("season","week","home","away","home_score","away_score")
+# The two branches use different game ID formats. Match by the actual matchup.
+played <- inner_join(hist,box,by=keys,relationship="one-to-one")
+stopifnot(nrow(played)==2895)
+games <- bind_rows(hist,future) |> arrange(season,week,game_id)
+ix <- match(games$game_id,processed$game_id)
+stopifnot(nrow(processed)==nrow(games),!anyNA(ix),!anyDuplicated(games$game_id),
+          all(games$home==processed$home_team[ix]),all(games$away==processed$away_team[ix]),
+          all(games$season==processed$season[ix]),all(games$week==processed$week[ix]),
+          all(is.na(processed$home_win[processed$season==2026])))
+games$margin <- games$home_score-games$away_score
+games$y <- ifelse(games$margin==0,NA_integer_,as.integer(games$margin>0))
+teams <- sort(unique(games$home))
+stopifnot(length(teams)==32,all(games$away %in% teams),all(games$home!=games$away))
+```
+
+One 2022 game was canceled. We score the games that took place and use actual game counts for historical averages. We derive ties from scores because the processed binary response combines ties with away wins. Games without a winner contribute to the tie rate and standings but are excluded from the conditional win classifiers.
+
+```{r audit}
+audit <- games |> group_by(season) |>
+  summarise(Games=n(),Decisive=sum(!is.na(y)),Ties=if(all(is.na(margin))) NA_integer_
+                else sum(margin==0),.groups="drop")
+stopifnot(sum(audit$Decisive[audit$season %in% 2021:2025])==1355L)
+save_csv(audit,"data_audit.csv")
+tab(audit, col.names=c("Season","Scheduled or played","Decisive outcomes observed","Ties observed"))
+```
+
+# 2. Pregame predictors
+
+For each team we compute prior-season offensive and defensive EPA per play, scoring-margin standard deviation, average opponent win percentage, points and yards for and against per game, turnovers per game and turnover margin per game. A tie counts as half a win for schedule strength. Each matchup uses the **home minus away** difference in these ten measures, a frozen preseason Elo difference and a home-field indicator. The two tree models and a matched ridge regression receive identical predictors.
+
+```{r team-season}
+team_games <- bind_rows(
+  played |> transmute(season, team=home,opp=away,pf=home_score,pa=away_score,
+                      yf=home_yards,ya=away_yards,give=home_turnovers,take=away_turnovers),
+  played |> transmute(season, team=away,opp=home,pf=away_score,pa=home_score,
+                      yf=away_yards,ya=home_yards,give=away_turnovers,take=home_turnovers))
+records <- team_games |> group_by(season,team) |>
+  summarise(pct=mean((pf>pa)+0.5*(pf==pa)),wins=sum(pf>pa),.groups="drop")
+profiles <- team_games |>
+  left_join(select(records,season,opp=team,pct),by=c("season","opp"),
+            relationship="many-to-one") |>
+  group_by(season,team) |>
+  summarise(consistency_sd=sd(pf-pa),sos=mean(pct),points_for=mean(pf),
+            points_against=mean(pa),yards_for=mean(yf),yards_against=mean(ya),
+            turnovers=mean(give),turnover_margin=mean(take-give),.groups="drop") |>
+  inner_join(epa,by=c("season","team"),relationship="one-to-one")
+stopifnot(nrow(profiles)==352, !anyNA(profiles))
+save_csv(profiles,"team_features.csv")
+```
+
+## Freeze the ratings
+
+Following the GitHub benchmark, teams start at 1,500. Each completed week updates ratings by 20 times the difference between the result (1, 0.5, or 0) and the Elo probability. Home advantage is 50 rating points. Two thirds of the deviation from 1,500 carries over to the following season. All games in a given forecast use the same **opening** ratings. Actual venues affect updates only for subsequent forecasts.
+
+For the trees and matched ridge, four late domestic relocations (three San Francisco games in 2020 and Buffalo in Week 11 of 2022) retain the preseason home designation. Philadelphia at Jacksonville in 2026 is treated as neutral because the archived schedule names Tottenham Hotspur Stadium and the project marks it international. We also reproduce GitHub's historical venue convention separately for its two reference rows.
+
+```{r preseason-elo}
+elo_prob <- function(d,field) plogis(log(10)*(d+50*field)/400)
+rating <- setNames(rep(1500,32),teams)
+games$elo <- NA_real_
+for (yr in 2015:2026) {
+  rows <- which(games$season==yr)
+  rating <- 1500+(2/3)*(rating-1500)
+  games$elo[rows] <- rating[games$home[rows]]-rating[games$away[rows]]
+  if (yr==2026) break
+  for (w in unique(games$week[rows])) {
+    g <- games[rows[games$week[rows]==w],]
+    h <- g$home; a <- g$away
+    stopifnot(!anyDuplicated(c(h,a)))
+    obs <- (g$margin>0)+0.5*(g$margin==0)
+    change <- 20*(obs-elo_prob(rating[h]-rating[a],g$field))
+    rating[h] <- rating[h]+change
+    rating[a] <- rating[a]-change
+  }
+  stopifnot(abs(sum(rating)-48000)<1e-6)
+}
+games$home_field <- games$field
+late_moves <- with(games,(season==2020 & home=="SF" & week %in% c(13,14,17)) |
+                     (season==2022 & home=="BUF" & week==11))
+stopifnot(sum(late_moves)==4)
+games$home_field[late_moves] <- 1L
+games$home_field[games$game_id=="2026_05_PHI_JAX"] <- 0L
+d <- filter(games,season>=2016)
+f <- setdiff(names(profiles),c("season","team"))
+profile_key <- paste(profiles$season,profiles$team)
+h <- match(paste(d$season-1L,d$home),profile_key)
+a <- match(paste(d$season-1L,d$away),profile_key)
+stopifnot(all(profiles$season[h]==d$season-1),all(profiles$season[a]==d$season-1))
+d[paste0("diff_",f)] <- profiles[h,f]-profiles[a,f]
+vars <- c("home_field","elo",paste0("diff_",f))
+stopifnot(length(vars)==12,all(is.finite(as.matrix(d[,vars]))))
+# Neither the current-season score nor an identifier enters the model matrix.
+save_csv(d[,c("game_id","season","week","home","away",vars,"y")],"matchups.csv")
+```
+
+# 3. Models and cross-validation
+
+The response is a home win **conditional on a decisive game**. All models predict probabilities. For a new season we select the lowest pooled validation Brier score, the mean squared difference between each probability and its 0/1 outcome. This gives each decisive game equal weight and penalizes confident mistakes. Ties in the tuning objective are resolved by the first grid entry.
+
+## Gradient boosting
+
+Following Class 32 (slides 4–14), we add shallow trees sequentially with a small learning rate. With Bernoulli loss the negative gradient on the log-odds scale is the observed outcome minus the fitted probability. Each new tree approximates those residuals. We fit one long path per depth and rate, then choose how far to proceed using earlier seasons. No random train/test split or built-in random folds are used.
+
+```{r gbm-grid}
+n_grid <- c(25L,50L,100L,150L,200L,300L,500L,750L,1000L,1500L)
+gb_grid <- expand.grid(trees=n_grid,depth=1:2,rate=c(0.01,0.03))
+gb_grid$id <- with(gb_grid,sprintf("gbm_%d_%.2f_%d",depth,rate,trees))
+gb_candidates <- function(x,y,newx,yr) {
+  paths <- unique(gb_grid[c("depth","rate")])
+  ans <- matrix(NA_real_,nrow(newx),nrow(gb_grid),dimnames=list(NULL,gb_grid$id))
+  for (i in seq_len(nrow(paths))) {
+    cfg <- paths[i,]
+    set.seed(41000L+10L*yr+i)
+    fit <- gbm::gbm.fit(x=x,y=y,distribution="bernoulli",
+      n.trees=max(n_grid),interaction.depth=cfg$depth,shrinkage=cfg$rate,
+      bag.fraction=0.5,n.minobsinnode=10L,keep.data=FALSE,verbose=FALSE)
+    cols <- which(gb_grid$depth==cfg$depth & gb_grid$rate==cfg$rate)
+    ans[,cols] <- predict(fit,newdata=newx,n.trees=n_grid,type="response")
+  }
+  ans
+}
+```
+
+## Bayesian additive regression trees
+
+Class 33 (slides 4–12 and 18–20) models a sum of weak trees. We use the binary probit version of `dbarts::bart`. The prior probability of splitting a node at depth *d* is 0.95 / (1 + *d*)². Backfitting updates each tree conditional on the others. We vary the tree count as in Class 33. The default binary fit gave uneven chain mixing in a pilot run (maximum forecast R-hat 1.217). We therefore include two stronger shrinkage settings alongside the default, choosing both parameters by inner Brier score. In the probit model increasing *k* from 2 to 4 or 8 pulls extreme probabilities toward 0.5. The tree structure prior stays fixed. We average the standard normal CDF of **each** latent draw to obtain the home-win probability.
+
+```{r bart-grid}
+bart_grid <- expand.grid(trees=c(50L,100L,200L),k=c(2,4,8))
+bart_grid$id <- paste0("bart_",bart_grid$trees,"_k",bart_grid$k)
+n_chain <- 4L
+n_post <- 1000L
+n_burn <- 400L
+final_post <- 6000L
+final_burn <- 1500L
+bart_candidate <- function(x,y,newx,yr,trees,k,refit=FALSE) {
+  seed <- as.integer(1000*yr+trees+if(refit) 500L else 0L)
+  draws_kept <- if (refit) final_post else n_post
+  set.seed(seed)
+  fit <- dbarts::bart(x.train=as.matrix(x),y.train=as.numeric(y),
+    x.test=as.matrix(newx),ntree=trees,k=k,base=0.95,power=2,
+    nchain=n_chain,nthread=as.integer(params$threads),combinechains=FALSE,
+    nskip=if(refit) final_burn else n_burn,ndpost=draws_kept,seed=seed,keeptrainfits=FALSE,verbose=FALSE)
+  # dbarts returns chains x retained iterations x games on the probit scale.
+  draws <- pnorm(fit$yhat.test)
+  stopifnot(all(dim(draws)==c(n_chain,draws_kept,nrow(newx))))
+  list(p=apply(draws,3,mean),draws=if(refit) draws else NULL)
+}
+```
+
+## Comparators
+
+We reproduce preseason Elo and the historical home-win baseline from the group code. As a controlled comparison, we also fit a ridge logistic model using the same 12 columns as the trees. We divide each column by its training root mean square and leave home field unpenalized. The penalty grid and objective follow the project's ridge model. This extra model is separate from the published 18-feature ridge regression.
+
+```{r paired-ridge}
+ridge_grid <- data.frame(lambda=c(0.0001,0.001,0.01,0.05,0.1,1))
+ridge_grid$id <- paste0("ridge_",ridge_grid$lambda)
+ridge_candidates <- function(x,y,newx) {
+  sc <- sqrt(colMeans(as.matrix(x)^2))
+  sc[sc<1e-12] <- 1
+  X <- sweep(as.matrix(x),2,sc,"/")
+  Z <- sweep(as.matrix(newx),2,sc,"/")
+  P <- vapply(ridge_grid$lambda,function(lambda) {
+    pen <- lambda*as.numeric(colnames(X)!="home_field")
+    objective <- function(b) {
+      eta <- drop(X %*% b)
+      mean(pmax(eta,0)+log1p(exp(-abs(eta)))-y*eta)+sum(pen*b^2)/2
+    }
+    grad <- function(b) {
+      drop(crossprod(X,plogis(drop(X %*% b))-y))/length(y)+pen*b
+    }
+    fit <- optim(rep(0,ncol(X)),objective,grad,method="BFGS",
+                 control=list(maxit=2000,reltol=1e-10))
+    stopifnot(fit$convergence==0L)
+    plogis(drop(Z %*% fit$par))
+  },numeric(nrow(newx)))
+  colnames(P) <- ridge_grid$id
+  P
+}
+```
+
+## Nested rolling-origin validation
+
+For the 2021 forecast the inner folds train on 2016–2017 and validate on 2018, then expand training by a year to validate on 2019 and 2020. The winning configuration is refitted through 2020 and scored on 2021. We repeat through 2025, then use 2018–2025 as inner validation seasons for 2026. A forecast year's outcomes never select its own settings. Each candidate's out-of-year predictions are computed once and reused only when that fold becomes historical.
+
+```{r rolling-validation}
+grids <- list(GBM=gb_grid,BART=bart_grid,Ridge=ridge_grid)
+ids <- unlist(lapply(grids,function(g) g$id),use.names=FALSE)
+sse <- setNames(numeric(length(ids)),ids)
+n_eval <- 0L
+tuning <- list(); fold_loss <- list(); predictions <- list()
+bart_draws <- NULL
+chain_checks <- list()
+for (yr in 2018:2026) {
+  tag <- as.character(yr)
+  message("Training for season ",yr)
+  train_all <- d[d$season<yr,]
+  tr <- train_all[!is.na(train_all$y),]
+  te <- d[d$season==yr,]
+  stopifnot(max(tr$season)==yr-1,min(tr$season)==2016,
+            !any(tr$game_id %in% te$game_id),nrow(te)>0)
+  # Make selections before fitting to predict yr, and before updating sse.
+  pick <- character()
+  if (yr>=2021) {
+    stopifnot(n_eval==sum(d$season>=2018 & d$season<yr & !is.na(d$y)))
+    pick <- vapply(grids,function(g) g$id[which.min(sse[g$id]/n_eval)],character(1))
+    tuning[[tag]] <- bind_rows(lapply(names(grids),function(model) {
+      grid <- grids[[model]]
+      data.frame(forecast=yr,model=model,inner_start=2018,inner_end=yr-1,
+                 inner_games=n_eval,grid,cv_brier=unname(sse[grid$id]/n_eval),
+                 selected=grid$id==pick[[model]])
+    }))
+  }
+  x <- tr[,vars,drop=FALSE]
+  newx <- te[,vars,drop=FALSE]
+  G <- gb_candidates(x,tr$y,newx,yr)
+  R <- ridge_candidates(x,tr$y,newx)
+  B <- matrix(NA_real_,nrow(te),nrow(bart_grid),dimnames=list(NULL,bart_grid$id))
+  if (yr<2026) for (j in seq_len(nrow(bart_grid))) {
+    cv_fit <- bart_candidate(x,tr$y,newx,yr,bart_grid$trees[j],bart_grid$k[j])
+    B[,j] <- cv_fit$p
+  }
+  P <- cbind(G,B,R)
+  stopifnot(identical(colnames(P),ids))
+  if (yr>=2021) {
+    base <- mean(tr$y[tr$field==1])
+    # Archive convention for checking Table 3, planned venue for new forecasts.
+    site <- if (yr==2026) te$home_field else te$field
+    pred <- te[,c("season","week","game_id","home","away","home_field","margin","y")]
+    pred$tie <- mean(train_all$margin==0)
+    pred$GBM <- P[,pick[["GBM"]]]
+    best <- bart_grid[bart_grid$id==pick[["BART"]],]
+    refit <- bart_candidate(x,tr$y,newx,yr,best$trees,best$k,refit=TRUE)
+    pred$BART <- refit$p
+    chain_checks[[tag]] <- data.frame(season=yr,game_id=te$game_id,
+      rhat=apply(refit$draws,3,function(z) posterior::rhat(t(z))),
+      bulk_ess=apply(refit$draws,3,function(z) posterior::ess_bulk(t(z))))
+    if (yr==2026) bart_draws <- refit$draws
+    rm(refit)
+    pred$Ridge <- P[,pick[["Ridge"]]]
+    pred$Elo <- elo_prob(te$elo,site)
+    pred$Home <- ifelse(site==1,base,0.5)
+    pred$Elo_planned <- elo_prob(te$elo,te$home_field)
+    pred$Home_planned <- ifelse(te$home_field==1,mean(tr$y[tr$home_field==1]),0.5)
+    predictions[[tag]] <- pred
+  }
+  if (yr<2026) {
+    idx <- !is.na(te$y)
+    stopifnot(all(is.finite(P)),all(P>=0 & P<=1))
+    errors <- colSums((P[idx,,drop=FALSE]-te$y[idx])^2)
+    fold_loss[[tag]] <- data.frame(validation=yr,train_through=yr-1,
+       train_games=nrow(tr),valid_games=sum(idx),id=ids,brier=unname(errors/sum(idx)))
+    sse <- sse+errors
+    n_eval <- n_eval+sum(idx)
+  }
+}
+cv <- bind_rows(tuning)
+chosen <- filter(cv,selected)
+pred <- bind_rows(predictions)
+models <- c("GBM","BART","Ridge","Elo","Home","Elo_planned","Home_planned")
+stopifnot(!anyDuplicated(pred$game_id),nrow(chosen)==18,
+          all(is.finite(as.matrix(pred[,models]))),
+          all(as.matrix(pred[,models])>=0 & as.matrix(pred[,models])<=1),
+          all(is.na(pred$y[pred$season==2026])),length(bart_draws)>0)
+save_csv(bind_rows(fold_loss),"inner_fold_scores.csv")
+save_csv(cv,"cv_grid.csv")
+save_csv(chosen,"selected_parameters.csv")
+save_csv(pred,"game_predictions.csv")
+```
+
+```{r settings}
+settings <- chosen |> filter(model=="GBM") |>
+  transmute(Forecast=forecast,Validation=paste0("2018–",inner_end),
+            Games=inner_games,Depth=depth,Rate=rate,GBM=trees,
+            BART=chosen$trees[chosen$model=="BART"],k=chosen$k[chosen$model=="BART"],
+            Lambda=chosen$lambda[chosen$model=="Ridge"])
+tab(settings,col.names=c("Forecast","Inner folds","Games","Depth","Learning rate",
+                         "GBM trees","BART trees","BART k","Ridge penalty"))
+```
+
+```{r tuning-plot, fig.height=3.9}
+cv |> filter(forecast==2026,model=="GBM") |>
+  mutate(Depth=paste0("Depth ",depth)) |>
+  ggplot(aes(trees,cv_brier,color=factor(rate)))+
+  geom_line(linewidth=.7)+geom_point(size=1.6)+
+  geom_point(data=function(z) filter(z,selected),shape=1,size=5,stroke=1.2)+
+  facet_wrap(~Depth)+scale_color_manual(values=c("#00796d","#7945a0"))+
+  scale_x_log10(breaks=c(25,100,300,750,1500),labels=c("25","100","300","750","1500"))+
+  labs(title="Selecting the 2026 boosting model",color="Learning rate",
+       x="Number of trees (log scale)",y="Validation Brier score",
+       subtitle="The circle marks the minimum pooled score over the 2018–2025 folds.")
+```
+
+```{r final-bart-tuning}
+tab(cv |> filter(model=="BART",forecast==2026) |>
+      transmute(Trees=trees, k, Brier=cv_brier, Selected=ifelse(selected,"Yes","")),
+    digits=5,caption="BART validation results for the 2026 forecast")
+```
+
+# 4. From game probabilities to wins
+
+Let *p* denote the estimated chance of a home win given a decisive outcome. Let *q* be the fraction of ties in all training games for that season. The three probabilities are **(1 − q)p** for a home win, **q** for a tie, and **(1 − q)(1 − p)** for an away win. Summing each team's win probabilities gives expected wins. Linearity of expectation makes this calculation valid even when games are dependent. A bye adds no game and a tie adds zero wins.
+
+```{r team-totals}
+# Keep ties in schedule totals even though classifiers exclude them.
+win_table <- function(z,probs) {
+  all_teams <- c(z$home,z$away)
+  home <- probs*(1-z$tie)
+  away <- (1-probs)*(1-z$tie)
+  stopifnot(max(abs(home+away+z$tie-1))<1e-10)
+  sums <- rowsum(rbind(home,away),all_teams)[teams,,drop=FALSE]
+  stopifnot(max(abs(colSums(sums)-sum(1-z$tie)))<1e-8)
+  data.frame(season=z$season[1],team=teams,
+             games=as.integer(table(factor(all_teams,levels=teams))),sums,
+             row.names=NULL,check.names=FALSE)
+}
+team_pred <- bind_rows(lapply(predictions,function(z) {
+  probs <- as.matrix(z[,models])
+  # Equal-strength benchmark uses 17 games in the published 2023–25 window.
+  probs <- cbind(probs,Equal=0.5)
+  win_table(z,probs)
+})) |> left_join(select(records,season,team,wins),by=c("season","team"),
+                 relationship="one-to-one")
+stopifnot(nrow(team_pred)==32*6,all(team_pred$games[team_pred$season>=2023]==17),
+          !anyNA(team_pred$wins[team_pred$season<2026]),
+          all(is.na(team_pred$wins[team_pred$season==2026])))
+save_csv(team_pred,"season_predictions.csv")
+future_games <- predictions[["2026"]]
+game_export <- future_games[,c("game_id","week","home","away","home_field","tie")]
+for(m in c("GBM","BART","Ridge","Elo","Home")) {
+  game_export[[paste0(m,"_home_win")]] <- (1-future_games$tie)*future_games[[m]]
+  game_export[[paste0(m,"_away_win")]] <- (1-future_games$tie)*(1-future_games[[m]])
+}
+```
+
+## BART uncertainty
+
+We ran four chains per fit. Tuning discards 400 and retains 1,000 draws per chain. A fresh fit at each selected setting discards 1,500 and retains 6,000 per chain. For each posterior draw we sum the 17 win probabilities for a team, keeping that draw shared across its schedule. The 5th and 95th percentiles describe uncertainty in **expected wins**, conditional on the model and the fitted tie rate. Actual wins also vary because game outcomes are random. The interval is therefore narrower than a full season prediction interval would typically be.
+
+```{r posterior-check}
+# posterior expects iterations in rows and chains in columns.
+checks <- bind_rows(chain_checks)
+stopifnot(all(is.finite(checks$rhat)),all(is.finite(checks$bulk_ess)))
+save_csv(checks,"bart_diagnostics.csv")
+diag26 <- filter(checks,season==2026)
+Bprob <- matrix(bart_draws,nrow=n_chain*final_post)
+stopifnot(max(abs(colMeans(Bprob)-future_games$BART))<1e-10)
+q <- unique(future_games$tie)
+stopifnot(length(q)==1)
+gq <- apply((1-q)*Bprob,2,quantile,probs=c(.05,.95))
+game_export$BART_home_p05 <- gq[1,]
+game_export$BART_home_p95 <- gq[2,]
+save_csv(game_export,"games_2026.csv")
+bw <- vapply(teams,function(tm) {
+  hi <- future_games$home==tm
+  ai <- future_games$away==tm
+  (1-q)*(rowSums(Bprob[,hi,drop=FALSE])+rowSums(1-Bprob[,ai,drop=FALSE]))
+},numeric(nrow(Bprob)))
+bounds <- apply(bw,2,quantile,probs=c(.05,.95))
+wins26 <- team_pred |> filter(season==2026) |>
+  select(team,games,GBM,BART,Ridge,Elo,Home) |>
+  mutate(BART_p05=unname(bounds[1,team]),BART_p95=unname(bounds[2,team]))
+stopifnot(max(abs(wins26$BART-colMeans(bw)[wins26$team]))<1e-8)
+wins26 <- arrange(wins26,desc(BART))
+save_csv(wins26,"wins_2026.csv")
+```
+
+For the 272 forecast game probabilities, the largest rank-normalized R-hat was **`r fmt(max(diag26$rhat),3)`** and the smallest bulk effective sample size was **`r round(min(diag26$bulk_ess))`**. These diagnostics check MCMC mixing for the selected 2026 probabilities. They cannot validate the football assumptions.
+
+## Forecasts for all 32 teams {#forecasts}
+
+The historical tie rate used for 2026 is `r fmt(100*q,2)`%. Both tree models allocate `r fmt(sum(wins26$BART),2)` expected wins across 272 games. The rest are expected ties. The table is ordered by BART expected wins for readability. The Los Angeles Rams (LA) led both sets of forecasts in the archived run. The differences among the top teams are small relative to the uncertainty in their win totals.
+
+```{r win-plot, fig.height=8.6}
+plot26 <- wins26 |> mutate(team=factor(team,levels=rev(team)))
+ggplot(plot26,aes(y=team))+
+  geom_vline(xintercept=8.5,color="#acbfc9",linetype="dashed")+
+  geom_segment(aes(x=BART_p05,xend=BART_p95,yend=team),
+               color="#d6cae7",linewidth=1.35)+
+  geom_point(aes(x=BART,color="BART"),size=2.65)+
+  geom_point(aes(x=GBM,color="GBM"),size=2.8,shape=17)+
+  scale_color_manual(values=pal)+
+  labs(title="2026 preseason win forecasts",x="Expected regular-season wins",y=NULL,
+       subtitle="The line for each team spans its 90% BART credible interval for expected wins.",
+       color=NULL)+theme(panel.grid.major.y=element_line(color="#eff2f5"))
+```
+
+```{r win-table}
+tab(wins26 |> transmute(Team=team,GBM,BART,
+    Interval=paste0(fmt(BART_p05,2),"–",fmt(BART_p95,2)),Ridge,Elo),
+    digits=2,col.names=c("Team","GBM","BART","90% BART interval","Matched ridge","Elo"))
+```
+
+# 5. Reproduction notes and sources
+
+The default inputs were retrieved December 13, 2026 (Central time). The schedule was archived on **September 8, 2026 at 23:45 UTC**. The two project commits supply historical team statistics, historical scores and schedule identifiers. Their exact file hashes and URLs are in `input_manifest.csv`. The project snapshot reports `nflreadr` 1.5.0. The data audit, candidate scores, chosen settings, held-out predictions, diagnostics and comparison tables are written under `r out`. The default path does not require a live data connection when the inputs are present.
+
+- [NFL schedule archive](https://github.com/nflverse/nfldata/tree/04cbe4f352049d7863a6819c2aa480e51b43d72f/data) and [nflreadr play-by-play](https://nflreadr.nflverse.com/reference/load_pbp.html) provide the schedule and EPA sources.
+- [Project feature engineering](https://github.com/liamphenson/sds-4210-final-project-henson-qiu-zhong-liu/blob/864c80c452a3859f35845e9bf5e3b6e87c94550e/data_preprocessing_fix_FE.Rmd) defines EPA, venue indicators, stability and schedule strength. [Project simulation code and box scores](https://github.com/liamphenson/sds-4210-final-project-henson-qiu-zhong-liu/tree/43cfc9b765d4cdfe02015d3523fb26e8e44b8438/Simulation) supply the previous-season features, Elo and ridge conventions and evaluation protocol.
+- [Compiled project results](https://github.com/liamphenson/sds-4210-final-project-henson-qiu-zhong-liu/blob/43cfc9b765d4cdfe02015d3523fb26e8e44b8438/Simulation/NFL_Final_Project_Concise.pdf) give Table 3 (page 12), Table 5 (pages 13–14) and Table 9 (pages 18–19). We use their published precision for rows labeled “Reported.”
+- SDS 4210/5210, Class 32, slides 4–14 and Class 33, slides 4–20 guide the tree models. See `help("gbm.fit", package="gbm")` and `help("bart", package="dbarts")` for the binary-response implementations.
+
+```{r versions}
+versions <- data.frame(Package=c("R",pkgs),
+  Version=c(as.character(getRversion()),vapply(pkgs,function(p)
+    as.character(packageVersion(p)),character(1))))
+save_csv(versions,"versions.csv")
+writeLines(c(paste("Run time (UTC)", format(Sys.time(),tz="UTC",usetz=TRUE)),
+             paste("Rebuild from nflreadr",params$rebuild_from_nflreadr),
+             capture.output(sessionInfo())),file.path(out,"sessionInfo.txt"))
+tab(versions)
+```
+
+# 6. Comparison with the GitHub models {#comparison}
+
+## How to read the comparisons
+
+The project asks for regular-season wins. We report **win MAE and RMSE** over the same 96 team-seasons as Table 9. We also compare the component game probabilities with Table 3 using accuracy at 0.5, Brier score and natural-log loss. Lower is better for every error metric. Higher is better for accuracy.
+
+“Fitted” means this notebook estimated the model. “Reproduced” means the group benchmark was recalculated from the underlying games. “Reported” means the score was transcribed from the linked PDF and was not refitted here. “Derived” means we summed an existing model's probabilities to produce a new win-total comparison.
+
+```{r score-functions}
+labels <- c(GBM="Gradient boosting",BART="BART",Ridge="Ridge, matched inputs",
+            Elo="Preseason Elo",Home="Home advantage",Equal="Equal strength",
+            Elo_planned="Elo, planned venue",Home_planned="Home, planned venue")
+game_scores <- function(z,ids) {
+  z <- z[!is.na(z$y),]
+  bind_rows(lapply(ids,function(m) {
+    p <- z[[m]]
+    pp <- pmin(pmax(p,1e-10),1-1e-10)
+    data.frame(Model=unname(labels[m]),N=nrow(z),
+      Accuracy=mean((p>=0.5)==z$y),Brier=mean((p-z$y)^2),
+      LogLoss=-mean(z$y*log(pp)+(1-z$y)*log1p(-pp)))
+  }))
+}
+season_scores <- function(z,ids) {
+  stopifnot(!anyNA(z$wins))
+  bind_rows(lapply(ids,function(m) {
+    e <- z[[m]]-z$wins
+    data.frame(Model=unname(labels[m]),N=nrow(z),
+               MAE=mean(abs(e)),RMSE=sqrt(mean(e^2)))
+  }))
+}
+held <- filter(pred,season %in% 2021:2025,!is.na(y))
+season_test <- filter(team_pred,season %in% 2023:2025)
+stopifnot(nrow(held)==1355,nrow(season_test)==96,!anyDuplicated(held$game_id))
+by_year <- bind_rows(lapply(2021:2025,function(yr)
+  game_scores(filter(held,season==yr),models) |> mutate(Season=yr)))
+by_team_year <- bind_rows(lapply(2021:2025,function(yr)
+  season_scores(filter(team_pred,season==yr),c(models,"Equal")) |> mutate(Season=yr)))
+save_csv(by_year,"game_metrics_by_year.csv")
+save_csv(by_team_year,"win_metrics_by_year.csv")
+# Fixed references from the group's compiled Table 3. The two replicated
+# benchmarks also serve as checks on folds, venue encoding and tie handling.
+published_game <- data.frame(
+  Model=c("Preseason Elo","PCA + preseason Elo logistic","PCA logistic",
+          "PCA linear","18-feature ridge logistic","18-feature logistic","Home advantage"),
+  N=1355L,
+  Accuracy=c(.5941,.5764,.5705,.5749,.5624,.5697,.5410),
+  Brier=c(.2386,.2393,.2402,.2405,.2411,.2439,.2487),
+  LogLoss=c(.6700,.6718,.6735,.6743,.6751,.6813,.6905))
+recomputed <- game_scores(held,c("Elo","Home"))
+# Table 9. Both MAE and RMSE are in wins per team-season.
+published_season <- data.frame(
+  Model=c("Dynamic + frozen QB","Dynamic, no shock","Dynamic + shock",
+          "Equal strength","Original PCA simulator"),N=96L,
+  MAE=c(2.5133,2.5427,2.5398,2.7415,2.6597),
+  RMSE=c(3.1149,3.0989,3.0951,3.2788,3.2182))
+equal <- season_scores(season_test,"Equal")
+if (!params$rebuild_from_nflreadr) {
+  stopifnot(all(round(as.matrix(recomputed[,3:5]),4)==
+                  as.matrix(published_game[c(1,7),3:5])),
+            all(round(as.matrix(equal[,3:4]),4)==as.matrix(published_season[4,3:4])))
+}
+new_models <- c("GBM","BART","Ridge")
+board <- bind_rows(
+  game_scores(held,new_models) |> mutate(Source="Fitted"),
+  recomputed |> mutate(Source="Reproduced"),
+  published_game |> filter(!Model %in% recomputed$Model) |> mutate(Source="Reported")
+) |> arrange(Brier)
+win_board <- bind_rows(
+  season_scores(season_test,new_models) |> mutate(Source="Fitted"),
+  season_scores(season_test,c("Elo","Home")) |> mutate(Source="Derived"),
+  equal |> mutate(Source="Reproduced"),
+  published_season |> filter(Model!="Equal strength") |> mutate(Source="Reported")
+) |> arrange(MAE)
+save_csv(board,"preseason_comparison.csv")
+save_csv(win_board,"season_comparison.csv")
+save_csv(game_scores(held,c("GBM","BART","Ridge","Elo_planned","Home_planned")),
+         "planned_venue_sensitivity.csv")
+```
+
+## Weekly models have more information
+
+Table 5 covers the same decisive games but allows updates after completed weeks. Even the frozen-QB weekly variant updates team strength. We show these results separately because those updates are unavailable on September 8. A weekly model cannot be chosen for the preseason task on the strength of this table alone.
+
+```{r weekly-reference}
+weekly <- data.frame(Model=c("QB weekly + score","QB weekly + EPA","Dynamic score",
+  "QB frozen + score","Dynamic EPA","Tuned weekly Elo","PCA + weekly Elo","Home advantage"),
+  N=1355L,Accuracy=c(.6391,.6443,.6354,.6354,.6236,.6406,.6295,.5410),
+  Brier=c(.2246,.2253,.2256,.2258,.2262,.2267,.2288,.2487),
+  LogLoss=c(.6406,.6422,.6426,.6432,.6439,.6452,.6503,.6905),Source="Reported")
+save_csv(weekly,"weekly_reference.csv")
+tab(weekly,caption="Weekly forecasts, 2021–2025. All figures from Table 5.")
+```
+
+## Preseason game probabilities
+
+```{r preseason-board}
+tab(board,col.names=c("Model","Games","Accuracy","Brier","Log loss","Source"),
+    caption="2021–2025 decisive games, ordered by Brier score")
+```
+
+```{r annual-brier, fig.height=4.5}
+annual <- by_year |> filter(Model %in% labels[c("GBM","BART","Elo","Home","Ridge")])
+cols <- setNames(unname(pal),labels[names(pal)])
+ggplot(annual,aes(Season,Brier,colour=Model,shape=Model))+
+  geom_line(linewidth=.8)+geom_point(size=2.6)+scale_color_manual(values=cols)+
+  scale_x_continuous(breaks=2021:2025)+
+  labs(title="Probability errors by held-out season",y="Brier score",x=NULL,
+       colour=NULL,shape=NULL)+theme(legend.text=element_text(size=9))
+```
+
+```{r contrasts}
+get_score <- function(tbl,model,metric) tbl[[metric]][match(model,tbl$Model)]
+gb_brier <- get_score(board,"Gradient boosting","Brier")
+bart_brier <- get_score(board,"BART","Brier")
+elo_brier <- get_score(board,"Preseason Elo","Brier")
+annual_pair <- function(model) annual$Brier[annual$Model==model]
+n_better <- sum(annual_pair("Gradient boosting")<annual_pair("Preseason Elo"))
+planned <- game_scores(held,c("Elo_planned","Home_planned"))
+```
+
+Boosting's Brier score was **`r fmt(gb_brier)`**, compared with **`r fmt(bart_brier)`** for BART and **`r fmt(elo_brier)`** for preseason Elo. Boosting had lower Brier error than Elo in `r n_better` of five seasons. Elo's classification accuracy was `r fmt(100*recomputed$Accuracy[1],2)`%. A model can assign better probabilities without picking the winner more often, since a change from 51% to 70% leaves the predicted winner unchanged.
+
+With the same planned-venue convention as the trees, Elo and the home baseline scored `r fmt(planned$Brier[1],5)` and `r fmt(planned$Brier[2],5)`. The venue sensitivity check is included in the output. The published PCA and 18-feature models use different predictors. The matched ridge row is the closest comparison for isolating the contribution of the learning method.
+
+## Regular-season wins
+
+```{r win-board}
+tab(win_board,col.names=c("Model","Team-seasons","MAE","RMSE","Source"),
+    caption="2023–2025 team wins, ordered by mean absolute error")
+```
+
+```{r win-sensitivity}
+annual_wins <- by_team_year |> filter(Season>=2023,Model %in% labels[c("GBM","BART","Elo","Equal")])
+mae_by_year <- data.frame(Season=2023:2025)
+for (m in c("GBM","BART","Elo","Equal"))
+  mae_by_year[[m]] <- annual_wins$MAE[annual_wins$Model==labels[m]]
+tab(mae_by_year,digits=3,caption="Mean absolute error in wins, by season")
+```
+
+```{r results-text, include=FALSE}
+gb_mae <- get_score(win_board,"Gradient boosting","MAE")
+bart_mae <- get_score(win_board,"BART","MAE")
+elo_mae <- get_score(win_board,"Preseason Elo","MAE")
+best_tree <- if (gb_mae<bart_mae) "Gradient boosting" else "BART"
+best_mae <- min(gb_mae,bart_mae)
+```
+
+**`r best_tree` had the lower win-total error of the two tree models.** Boosting missed by `r fmt(gb_mae,3)` wins per team on average and BART by `r fmt(bart_mae,3)`. Summing the group's preseason Elo probabilities yielded `r fmt(elo_mae,3)`, an absolute difference of only `r fmt(abs(best_mae-elo_mae),3)` wins from the better tree model. The equal-strength benchmark missed by `r fmt(equal$MAE,3)` wins.
+
+The model with the smallest game-level Brier score need not give the smallest season error. Several small errors in the same direction for one team accumulate when we sum its probabilities across a season. In the archived run, boosting led on Brier score, while Elo had the lowest win MAE. Boosting was within 0.01 wins of the published dynamic model with frozen quarterback information.
+
+Three backtest seasons offer limited evidence about small differences. Teams share opponents and games, so these 96 errors are dependent. The group's dynamic simulators update team strength within simulated seasons, while these trees hold it fixed. Roster changes, injuries and unexpected quarterback switches remain unmodeled. A future test could update team strength within each simulated path and evaluate new seasons using the same preseason cutoff.
+
