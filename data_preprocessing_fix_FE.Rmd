@@ -324,9 +324,11 @@ This part builds the final **game-level** datasets. Each row is one regular-seas
 - **Game-context indicators:** `international` (played outside the US) and `primetime` (kickoff at or after 7:00 PM ET).
 - **Pre-game context from nflreadr:** `div_game` (division matchup), and `home_rest` / `away_rest` (days since each team's previous game).
 - **Response variable:** `home_win` (1 if the home team won, 0 if it lost or tied). It is `NA` for the 2026 test season.
-- **Team features for both teams (`home_prev_*` / `away_prev_*`):** EPA per play, consistency, strength of schedule, and the Pro Football Reference standings (`standings.csv`).
+- **Team features for both teams (`home_prev_*` / `away_prev_*`):** EPA per play, consistency, strength of schedule, season records, and Pro Football Reference's opponent-adjusted ratings.
 
-**Why features come from the previous season:** off/def EPA, consistency, SoS, and standings are season totals, and they are only known once a season ends. Using season *s* values to predict season *s* games would leak the outcomes into the predictors, and 2026 values don't exist before the 2026 games are played. So every game in season *s* uses team features from season *s − 1*. For 2015 games this means 2014 features: Step 6 computes 2014 EPA, and Step 5 rebuilds the 2014 standings, since `standings.csv` starts in 2015.
+**Data sources:** game rows, scores, dates, weekdays, team records, playoff flags, and the game context come from nflreadr. Pro Football Reference supplies only what nflreadr does not have: actual kickoff times (`season*.csv`, `test_2026.csv`) and the `srs`, `osrs`, `dsrs`, and `pfr_sos` ratings (`standings.csv`). Step 5 checks that nflreadr reproduces every other `standings.csv` column exactly.
+
+**Why features come from the previous season:** off/def EPA, consistency, SoS, and standings are season totals, and they are only known once a season ends. Using season *s* values to predict season *s* games would leak the outcomes into the predictors, and 2026 values don't exist before the 2026 games are played. So every game in season *s* uses team features from season *s − 1*. For 2015 games this means 2014 features: Step 6 computes 2014 EPA, and Step 5 computes the 2014 ratings, since `standings.csv` starts in 2015.
 
 All four datasets have exactly the same columns, in the same order and with the same types (checked in Step 8). Every column is described in `data/processed/column_reference.txt`.
 
@@ -341,7 +343,7 @@ Final datasets:
 
 ### Step 1: Map Pro Football Reference team names to abbreviations
 
-Pro Football Reference uses full team names, including historical ones (e.g., St. Louis Rams, San Diego Chargers, Oakland Raiders, Washington Redskins / Football Team). Each name is matched on its nickname (the last word) to the standardized abbreviations used in `model_data`.
+Pro Football Reference (PFR) is used only where it adds something nflreadr does not have: actual kickoff times (Step 3) and PFR's opponent-adjusted ratings (`srs`, `osrs`, `dsrs`, `pfr_sos`; Step 5). PFR uses full team names, including historical ones (e.g., St. Louis Rams, San Diego Chargers, Oakland Raiders, Washington Redskins / Football Team). Each name is matched on its nickname (the last word) to the standardized abbreviations used in `model_data`.
 
 ```{r}
 team_nickname_map <- c(
@@ -369,19 +371,50 @@ pfr_name_to_abbr <- function(team_name) {
 }
 ```
 
-### Step 2: Load and clean regular-season game results (2015–2025)
+### Step 2: Load regular-season games (2015–2026) from nflreadr
 
-The `season*.csv` files list each game as winner/loser. An `@` in the unnamed sixth column means the winner was the away team. Playoff rows, section headers, and the source footer are dropped by keeping only numeric weeks.
+Every game row comes from the nflreadr schedules: `game_id`, season, week, date, weekday, home and away team, the final score (2015–2025 only), and the pre-game context used in Step 4. This is the same set of 3,167 games with the same teams, dates and scores as the PFR files; nflreadr's weekday is also correct for four 2023 week-15 games that PFR lists on the wrong day.
+
+2026 results are left out on purpose: the test set must not contain outcomes, even though nflreadr fills in scores as the 2026 season is played.
 
 ```{r}
-# List the files for training seasons sourced from the Pro Football Reference
-season_files <- list.files(
-  path = "./data",
-  pattern = "^season.*\\.csv$",
-  full.names = TRUE,
-  ignore.case = TRUE
-)
+nfl_schedules <- nflreadr::load_schedules(2014:2026) %>%
+  dplyr::mutate(
+    season = as.integer(season),
+    week = as.integer(week),
+    home_team = standardize_team(home_team),
+    away_team = standardize_team(away_team)
+  )
 
+nfl_games <- nfl_schedules %>%
+  dplyr::filter(game_type == "REG", season >= 2015L) %>%
+  dplyr::transmute(
+    game_id, season, week,
+    game_date = as.Date(gameday),
+    weekday = substr(weekday, 1, 3),          # "Sunday" -> "Sun"
+    home_team, away_team,
+    home_score = dplyr::if_else(season <= 2025L, as.integer(home_score), NA_integer_),
+    away_score = dplyr::if_else(season <= 2025L, as.integer(away_score), NA_integer_),
+    location, stadium,
+    div_game = as.integer(div_game),
+    home_rest = as.integer(home_rest),
+    away_rest = as.integer(away_rest)
+  )
+
+# Expected: 256 games per season through 2020, 272 from 2021
+# (2022 has 271 because BUF @ CIN was canceled)
+table(nfl_games$season)
+stopifnot(!anyDuplicated(nfl_games$game_id),
+          !anyNA(nfl_games$home_score[nfl_games$season <= 2025L]))
+```
+
+### Step 3: Kickoff times from Pro Football Reference
+
+nflreadr stores each game's scheduled time slot, while PFR records the actual kickoff (e.g., 1:02 PM). nflreadr also lists several 2017–2018 London games at 9:30 PM instead of 9:30 AM, which would mislabel them as primetime. Kickoff times therefore come from the PFR files: the `season*.csv` results for 2015–2025 and the `test_2026.csv` schedule for 2026. The 2026 schedule is kept as a preseason snapshot: its kickoff times, dates, and weekdays are used as published, so later flex-scheduling changes in nflreadr's live schedule don't alter the test set. Dates without a year in `test_2026.csv` belong to 2027 when they fall in January or February.
+
+Games are matched on season, week, and the two teams. Every game must match, and the PFR dates must agree with nflreadr for 2015–2025.
+
+```{r}
 pfr_game_cols <- c("week", "day", "date", "time", "winner", "game_location",
                    "loser", "boxscore", "pts_w", "pts_l", "yds_w", "to_w",
                    "yds_l", "to_l")
@@ -397,42 +430,22 @@ read_pfr_season <- function(file) {
     dplyr::mutate(season = as.integer(stringr::str_extract(basename(file), "\\d{4}")))
 }
 
+season_files <- list.files(path = "./data", pattern = "^season.*\\.csv$",
+                           full.names = TRUE, ignore.case = TRUE)
+
 # The source footer row has fewer columns, which readr reports as a parsing
 # problem; that row is removed below, so the warning is suppressed here.
-season_data <- suppressWarnings(purrr::map_dfr(season_files, read_pfr_season))
-
-pfr_games <- season_data %>%
+pfr_times_hist <- suppressWarnings(purrr::map_dfr(season_files, read_pfr_season)) %>%
   # Keep regular-season games only (playoff weeks are labeled e.g. "WildCard")
   dplyr::filter(stringr::str_detect(week, "^\\d+$")) %>%
-  dplyr::mutate(
-    week = as.integer(week),
-    game_date = as.Date(date),
-    pts_w = as.integer(pts_w),
-    pts_l = as.integer(pts_l),
-    winner_is_away = dplyr::coalesce(game_location == "@", FALSE),
-    home_name = dplyr::if_else(winner_is_away, loser, winner),
-    away_name = dplyr::if_else(winner_is_away, winner, loser),
-    home_score = dplyr::if_else(winner_is_away, pts_l, pts_w),
-    away_score = dplyr::if_else(winner_is_away, pts_w, pts_l),
-    home_team = pfr_name_to_abbr(home_name),
-    away_team = pfr_name_to_abbr(away_name),
+  dplyr::transmute(
+    season, week = as.integer(week),
+    team_a = pfr_name_to_abbr(winner), team_b = pfr_name_to_abbr(loser),
+    pfr_date = as.Date(date),
     kickoff_et = readr::parse_time(time, "%I:%M%p")
-  ) %>%
-  dplyr::select(season, week, game_date, weekday = day, kickoff_et,
-                home_team, away_team, home_score, away_score)
+  )
 
-# Expected: 256 games per season through 2020, 272 from 2021
-# (2022 has 271 because BUF @ CIN was canceled)
-table(pfr_games$season)
-colSums(is.na(pfr_games))
-```
-
-### Step 3: Load the 2026 schedule (test season)
-
-`test_2026.csv` lists visitor `@` home with blank scores. Dates have no year, so January games belong to 2027.
-
-```{r}
-pfr_2026 <- readr::read_csv(
+pfr_times_2026 <- readr::read_csv(
   "./data/test_2026.csv",
   skip = 1,
   col_names = c("week", "day", "date", "away_name", "away_pts",
@@ -441,28 +454,47 @@ pfr_2026 <- readr::read_csv(
   show_col_types = FALSE
 ) %>%
   dplyr::filter(stringr::str_detect(week, "^\\d+$")) %>%
-  dplyr::mutate(
-    season = 2026L,
-    week = as.integer(week),
-    game_year = dplyr::if_else(stringr::str_detect(date, "^(January|February)"),
-                               2027L, 2026L),
-    game_date = as.Date(paste(date, game_year), format = "%B %d %Y"),
-    home_team = pfr_name_to_abbr(home_name),
-    away_team = pfr_name_to_abbr(away_name),
-    home_score = NA_integer_,
-    away_score = NA_integer_,
+  dplyr::transmute(
+    season = 2026L, week = as.integer(week),
+    team_a = pfr_name_to_abbr(home_name), team_b = pfr_name_to_abbr(away_name),
+    pfr_date = as.Date(paste(date, dplyr::if_else(stringr::str_detect(date, "^(January|February)"),
+                                                  "2027", "2026")), format = "%B %d %Y"),
+    pfr_weekday = day,
     kickoff_et = readr::parse_time(stringr::str_remove_all(time, "\\s"), "%I:%M%p")
-  ) %>%
-  dplyr::select(season, week, game_date, weekday = day, kickoff_et,
-                home_team, away_team, home_score, away_score)
+  )
 
-dim(pfr_2026)
-colSums(is.na(pfr_2026))
+# Order-free matchup key: PFR lists games as winner/loser, so the home team is
+# not needed for matching
+matchup_key <- function(team_a, team_b) paste(pmin(team_a, team_b), pmax(team_a, team_b), sep = "_")
+
+pfr_kickoffs <- dplyr::bind_rows(pfr_times_hist, pfr_times_2026) %>%
+  dplyr::transmute(season, week, matchup = matchup_key(team_a, team_b), pfr_date, pfr_weekday, kickoff_et)
+
+nfl_games <- nfl_games %>%
+  dplyr::mutate(matchup = matchup_key(home_team, away_team)) %>%
+  dplyr::left_join(pfr_kickoffs, by = c("season", "week", "matchup"),
+                   relationship = "one-to-one")
+
+stopifnot(nrow(pfr_kickoffs) == nrow(nfl_games),
+          !anyNA(nfl_games$kickoff_et),
+          all(nfl_games$pfr_date[nfl_games$season <= 2025L] ==
+                nfl_games$game_date[nfl_games$season <= 2025L]))
+
+# 2026 games whose nflreadr date has moved since the PFR snapshot (flex scheduling)
+nfl_games %>%
+  dplyr::filter(season == 2026L, pfr_date != game_date) %>%
+  dplyr::select(game_id, week, game_date, pfr_date)
+
+# Keep the test season as a preseason snapshot: 2026 dates and weekdays come from the
+# PFR schedule, like the kickoff times, so later schedule changes don't alter the test set
+nfl_games <- nfl_games %>%
+  dplyr::mutate(game_date = dplyr::if_else(season == 2026L, pfr_date, game_date),
+                weekday = dplyr::if_else(season == 2026L, pfr_weekday, weekday))
 ```
 
 ### Step 4: Game-context columns (international, primetime, division game, rest)
 
-The Pro Football Reference files don't mark game locations. The nflreadr schedules mark every international game as `location == "Neutral"`. A few domestic games were also moved to neutral US stadiums, so those are listed and excluded explicitly:
+The nflreadr schedules mark every international game as `location == "Neutral"`. A few domestic games were also moved to neutral US stadiums, so those are listed and excluded explicitly:
 
 - 2020 weeks 13, 14, 17: 49ers home games played in Glendale, AZ (COVID-19 restrictions)
 - 2021 week 1: GB \@ NO played in Jacksonville (Hurricane Ida)
@@ -470,7 +502,7 @@ The Pro Football Reference files don't mark game locations. The nflreadr schedul
 
 `stadium_id` can't be used instead because it is miscoded for some recent international games (e.g., several 2025 games list the home team's US stadium).
 
-Primetime = kickoff at or after 7:00 PM ET (Thursday, Sunday, and Monday night games, plus Saturday and holiday night games). Kickoff times come from the Pro Football Reference files, which are in Eastern Time.
+Primetime = kickoff at or after 7:00 PM ET (Thursday, Sunday, and Monday night games, plus Saturday and holiday night games), using the PFR kickoff times from Step 3.
 
 The remaining columns come straight from the nflreadr schedules. Both are fixed by the published schedule, so they are known before the season starts:
 
@@ -490,77 +522,29 @@ domestic_neutral_games <- tibble::tribble(
   2022L,   11L,   "BUF"
 )
 
-nfl_schedules <- nflreadr::load_schedules(2015:2026) %>%
-  dplyr::filter(game_type == "REG") %>%
-  dplyr::mutate(
-    season = as.integer(season),
-    week = as.integer(week),
-    home_team = standardize_team(home_team),
-    away_team = standardize_team(away_team)
-  )
-
-international_games <- nfl_schedules %>%
+nfl_games <- nfl_games %>%
   dplyr::left_join(
     domestic_neutral_games %>% dplyr::mutate(domestic_neutral = TRUE),
     by = c("season", "week", "home_team")
   ) %>%
   dplyr::mutate(
-    international = as.integer(location == "Neutral" & is.na(domestic_neutral))
+    international = as.integer(location == "Neutral" & is.na(domestic_neutral)),
+    primetime = as.integer(kickoff_et >= hms::hms(hours = 19))
   )
 
-# Order-free matchup key, so games match even if a neutral-site game lists
-# home/away differently in the two sources
-matchup_key <- function(team_a, team_b) paste(pmin(team_a, team_b), pmax(team_a, team_b), sep = "_")
-
-game_context <- international_games %>%
-  dplyr::transmute(
-    game_id, season, week,
-    matchup = matchup_key(home_team, away_team),
-    nfl_home_team = home_team,
-    international, stadium,
-    div_game = as.integer(div_game),
-    nfl_home_rest = as.integer(home_rest),
-    nfl_away_rest = as.integer(away_rest)
-  )
-
-add_game_context <- function(games) {
-  out <- games %>%
-    dplyr::mutate(matchup = matchup_key(home_team, away_team)) %>%
-    dplyr::left_join(game_context, by = c("season", "week", "matchup"),
-                     relationship = "one-to-one") %>%
-    dplyr::mutate(
-      primetime = as.integer(kickoff_et >= hms::hms(hours = 19)),
-      # Rest is home/away specific: if nflreadr lists the home team differently
-      # from Pro Football Reference, swap it so it matches this dataset's home_team
-      same_home = home_team == nfl_home_team,
-      home_rest = dplyr::if_else(same_home, nfl_home_rest, nfl_away_rest),
-      away_rest = dplyr::if_else(same_home, nfl_away_rest, nfl_home_rest)
-    ) %>%
-    dplyr::select(-same_home, -nfl_home_rest, -nfl_away_rest)
-
-  if (any(is.na(out$game_id))) stop("Some games did not match the nflreadr schedule")
-  out
-}
-
-pfr_games <- add_game_context(pfr_games)
-pfr_2026 <- add_game_context(pfr_2026)
-
-# Games where the two sources disagree on the home team (expected: none or
-# only neutral-site games)
-dplyr::bind_rows(pfr_games, pfr_2026) %>%
-  dplyr::filter(home_team != nfl_home_team) %>%
-  dplyr::select(season, week, home_team, away_team, nfl_home_team, international)
+reg_games  <- nfl_games %>% dplyr::filter(season <= 2025L)
+games_2026 <- nfl_games %>% dplyr::filter(season == 2026L)
 
 # International games per season, and the full list for review
-dplyr::bind_rows(pfr_games, pfr_2026) %>%
+nfl_games %>%
   dplyr::count(season, wt = international, name = "international_games")
 
-dplyr::bind_rows(pfr_games, pfr_2026) %>%
+nfl_games %>%
   dplyr::filter(international == 1) %>%
   dplyr::select(season, week, away_team, home_team, kickoff_et, stadium)
 
 # Primetime games, division games, and rest per season
-dplyr::bind_rows(pfr_games, pfr_2026) %>%
+nfl_games %>%
   dplyr::group_by(season) %>%
   dplyr::summarise(
     primetime_games = sum(primetime),
@@ -571,40 +555,96 @@ dplyr::bind_rows(pfr_games, pfr_2026) %>%
   )
 ```
 
-### Step 5: Standings (team-season), including a rebuilt 2014 season
+### Step 5: Standings (team-season), 2014–2025
 
-`standings.csv` contains 2015–2025. Columns are renamed to avoid clashing with the existing features. For example, PFR's rating-based `SoS` becomes `pfr_sos`, which keeps it separate from the win-percentage-based `sos` from Step 6. Raw season totals (wins, PF, PA, PD) aren't comparable between 16-game (through 2020) and 17-game seasons, so per-game versions are added (`win_pct` and `mov` already exist, plus `pf_per_game` and `pa_per_game`). `div_winner` (`*`) and `playoff_team` (`*` or `+`) come from the markers on the team names.
+The standings columns are built from the nflreadr game results for every season:
 
-2015 games need 2014 standings, so 2014 is rebuilt from nflreadr game results:
+- `wins`, `losses`, `ties`, `points_for`, `points_against`, `season_point_diff` and `games` are counts and sums of regular-season games. `win_pct` (ties count as half a win), `mov` (average point differential), `pf_per_game` and `pa_per_game` are per-game versions, since raw totals aren't comparable between 16-game (through 2020) and 17-game seasons.
+- `playoff_team` marks the teams in Wild Card or Divisional round games. `div_winner` marks the teams that hosted a Wild Card game or had a bye (a Divisional-round home team that did not play in the Wild Card round).
 
-- W, L, T, PF, PA, PD, MoV, and win percentage are exact.
-- SRS, OSRS, and DSRS are solved as the least-squares ratings that Pro Football Reference uses: game margin = SRS(home) − SRS(away), and points scored = league average + OSRS(offense) − DSRS(defense), with ratings centered at 0. SoS = SRS − MoV.
-- Playoff teams and division winners come from the 2014 postseason games. Division winners either hosted a Wild Card game or had a bye.
+These match `standings.csv` exactly for 2015–2025 (checked below), including PFR's rounding of `win_pct` and `mov`, which rounds halves away from zero (0.8125 → 0.813, −5.25 → −5.3). The 2014 rows keep R's `round()`, as in the original build, so the processed values are unchanged.
 
-The rebuilt ratings are checked against `standings.csv` below. They should agree to within rounding for 16-game seasons.
+`standings.csv` is still the source of PFR's ratings for 2015–2025: `srs`, `osrs`, `dsrs`, and `pfr_sos` (PFR's rating-based strength of schedule, renamed to keep it separate from the win-percentage-based `sos` from Step 6). For 2014 they are solved as the least-squares ratings PFR uses: game margin = SRS(home) − SRS(away), and points scored = league average + OSRS(offense) − DSRS(defense), with ratings centered at 0; `pfr_sos` = SRS − MoV. This calculation agrees with PFR to within rounding for 16-game seasons (checked below).
 
 ```{r}
-standings <- readr::read_csv("./data/standings.csv", show_col_types = FALSE)
+# Round num / den to `digits` decimals, halves away from zero (PFR's convention),
+# using exact integer arithmetic so values like 0.8125 are not misrounded
+round_ratio <- function(num, den, digits) {
+  scale <- 10^digits
+  sign(num) * floor((2 * abs(num) * scale + den) / (2 * den)) / scale
+}
 
-standings_clean <- standings %>%
-  dplyr::transmute(
-    season = as.integer(year),
-    team = pfr_name_to_abbr(Tm),
-    div_winner = as.integer(stringr::str_detect(Tm, "\\*")),
-    playoff_team = as.integer(stringr::str_detect(Tm, "[*+]")),
-    wins = W, losses = L, ties = Tie,
-    win_pct = pct,
-    points_for = PF, points_against = PA,
-    season_point_diff = PD,
-    mov = MoV,
-    pfr_sos = SoS,
-    srs = SRS, osrs = OSRS, dsrs = DSRS
+reg_results <- nfl_schedules %>%
+  dplyr::filter(game_type == "REG", season <= 2025L, !is.na(result))
+postseason <- nfl_schedules %>%
+  dplyr::filter(game_type != "REG", season <= 2025L)
+
+team_results <- dplyr::bind_rows(
+  reg_results %>% dplyr::transmute(season, team = home_team, pf = home_score, pa = away_score),
+  reg_results %>% dplyr::transmute(season, team = away_team, pf = away_score, pa = home_score)
+)
+
+wc_teams <- postseason %>% dplyr::filter(game_type == "WC") %>%
+  { dplyr::bind_rows(dplyr::transmute(., season, team = home_team),
+                     dplyr::transmute(., season, team = away_team)) }
+div_teams <- postseason %>% dplyr::filter(game_type == "DIV") %>%
+  { dplyr::bind_rows(dplyr::transmute(., season, team = home_team),
+                     dplyr::transmute(., season, team = away_team)) }
+div_winners <- dplyr::bind_rows(
+  postseason %>% dplyr::filter(game_type == "WC") %>% dplyr::transmute(season, team = home_team),
+  postseason %>% dplyr::filter(game_type == "DIV") %>% dplyr::transmute(season, team = home_team) %>%
+    dplyr::anti_join(wc_teams, by = c("season", "team"))      # teams with a bye
+) %>% dplyr::distinct() %>% dplyr::mutate(div_winner = 1L)
+playoff_teams <- dplyr::bind_rows(wc_teams, div_teams) %>%
+  dplyr::distinct() %>% dplyr::mutate(playoff_team = 1L)
+
+records <- team_results %>%
+  dplyr::group_by(season, team) %>%
+  dplyr::summarise(
+    wins = sum(pf > pa), losses = sum(pf < pa), ties = sum(pf == pa),
+    points_for = sum(pf), points_against = sum(pa),
+    .groups = "drop"
   ) %>%
+  dplyr::left_join(div_winners, by = c("season", "team")) %>%
+  dplyr::left_join(playoff_teams, by = c("season", "team")) %>%
   dplyr::mutate(
+    div_winner = dplyr::coalesce(div_winner, 0L),
+    playoff_team = dplyr::coalesce(playoff_team, 0L),
     games = wins + losses + ties,
+    season_point_diff = points_for - points_against,
+    win_pct = dplyr::if_else(season == 2014L, round((wins + 0.5 * ties) / games, 3),
+                             round_ratio(2 * wins + ties, 2 * games, 3)),
+    mov = dplyr::if_else(season == 2014L, round(season_point_diff / games, 1),
+                         round_ratio(season_point_diff, games, 1)),
     pf_per_game = points_for / games,
     pa_per_game = points_against / games
   )
+
+# Expected: 8 division winners and 12 or 14 playoff teams per season
+records %>%
+  dplyr::group_by(season) %>%
+  dplyr::summarise(div_winners = sum(div_winner), playoff_teams = sum(playoff_team), .groups = "drop")
+
+# PFR ratings (2015-2025)
+standings <- readr::read_csv("./data/standings.csv", show_col_types = FALSE)
+pfr_ratings <- standings %>%
+  dplyr::transmute(season = as.integer(year), team = pfr_name_to_abbr(Tm),
+                   pfr_sos = SoS, srs = SRS, osrs = OSRS, dsrs = DSRS)
+
+# The nflreadr records must reproduce every other standings.csv column exactly
+pfr_check <- standings %>%
+  dplyr::transmute(season = as.integer(year), team = pfr_name_to_abbr(Tm),
+                   div_winner = as.integer(stringr::str_detect(Tm, "\\*")),
+                   playoff_team = as.integer(stringr::str_detect(Tm, "[*+]")),
+                   wins = W, losses = L, ties = Tie, win_pct = pct,
+                   points_for = PF, points_against = PA, season_point_diff = PD, mov = MoV) %>%
+  dplyr::inner_join(records, by = c("season", "team"), suffix = c("_pfr", "_nfl"))
+check_cols <- c("div_winner", "playoff_team", "wins", "losses", "ties", "win_pct",
+                "points_for", "points_against", "season_point_diff", "mov")
+mismatches <- vapply(check_cols, function(v)
+  sum(pfr_check[[paste0(v, "_pfr")]] != pfr_check[[paste0(v, "_nfl")]]), integer(1))
+mismatches
+stopifnot(nrow(pfr_check) == nrow(standings), all(mismatches == 0))
 
 # Solve SRS / OSRS / DSRS for one season of completed games
 compute_srs_ratings <- function(games) {
@@ -641,24 +681,13 @@ compute_srs_ratings <- function(games) {
   )
 }
 
-all_schedules <- nflreadr::load_schedules(2014:2025) %>%
-  dplyr::mutate(
-    season = as.integer(season),
-    home_team = standardize_team(home_team),
-    away_team = standardize_team(away_team)
-  )
-
-reg_results <- all_schedules %>%
-  dplyr::filter(game_type == "REG", !is.na(result))
-
 # Validate the rating calculation against Pro Football Reference (2015-2025)
 srs_check <- reg_results %>%
-  dplyr::filter(season >= 2015) %>%
+  dplyr::filter(season >= 2015L) %>%
   dplyr::group_by(season) %>%
   dplyr::group_modify(~ compute_srs_ratings(.x)) %>%
   dplyr::ungroup() %>%
-  dplyr::inner_join(standings_clean, by = c("season", "team"),
-                    suffix = c("_calc", "_pfr"))
+  dplyr::inner_join(pfr_ratings, by = c("season", "team"), suffix = c("_calc", "_pfr"))
 
 srs_check %>%
   dplyr::mutate(games_in_season = dplyr::if_else(season <= 2020, "16-game", "17-game")) %>%
@@ -670,50 +699,24 @@ srs_check %>%
     .groups = "drop"
   )
 
-# Rebuild the 2014 standings
-results_2014 <- reg_results %>% dplyr::filter(season == 2014)
-
-records_2014 <- dplyr::bind_rows(
-  results_2014 %>% dplyr::transmute(team = home_team, pf = home_score, pa = away_score),
-  results_2014 %>% dplyr::transmute(team = away_team, pf = away_score, pa = home_score)
-) %>%
-  dplyr::group_by(team) %>%
-  dplyr::summarise(
-    wins = sum(pf > pa), losses = sum(pf < pa), ties = sum(pf == pa),
-    points_for = sum(pf), points_against = sum(pa),
-    .groups = "drop"
-  )
-
-post_2014 <- all_schedules %>% dplyr::filter(season == 2014, game_type != "REG")
-wc_2014 <- post_2014 %>% dplyr::filter(game_type == "WC")
-div_2014 <- post_2014 %>% dplyr::filter(game_type == "DIV")
-wc_teams_2014 <- c(wc_2014$home_team, wc_2014$away_team)
-div_winners_2014 <- union(wc_2014$home_team, setdiff(div_2014$home_team, wc_teams_2014))
-playoff_teams_2014 <- union(wc_teams_2014, c(div_2014$home_team, div_2014$away_team))
-
-standings_2014 <- records_2014 %>%
-  dplyr::left_join(compute_srs_ratings(results_2014), by = "team") %>%
-  dplyr::mutate(
-    season = 2014L,
-    games = wins + losses + ties,
-    div_winner = as.integer(team %in% div_winners_2014),
-    playoff_team = as.integer(team %in% playoff_teams_2014),
-    win_pct = round((wins + 0.5 * ties) / games, 3),
-    season_point_diff = points_for - points_against,
-    mov = round(season_point_diff / games, 1),
+# 2014 ratings, rounded like PFR's published values
+ratings_2014 <- compute_srs_ratings(reg_results %>% dplyr::filter(season == 2014L)) %>%
+  dplyr::left_join(records %>% dplyr::filter(season == 2014L) %>%
+                     dplyr::select(team, season_point_diff, games), by = "team") %>%
+  dplyr::transmute(
+    season = 2014L, team,
     pfr_sos = round(srs - season_point_diff / games, 1),
-    srs = round(srs, 1), osrs = round(osrs, 1), dsrs = round(dsrs, 1),
-    pf_per_game = points_for / games,
-    pa_per_game = points_against / games
+    srs = round(srs, 1), osrs = round(osrs, 1), dsrs = round(dsrs, 1)
   )
 
-# Expected: 8 division winners and 12 playoff teams in 2014
-c(div_winners = sum(standings_2014$div_winner), playoff_teams = sum(standings_2014$playoff_team))
-
-standings_all <- dplyr::bind_rows(standings_2014, standings_clean) %>%
-  dplyr::select(names(standings_clean)) %>%
+standings_all <- records %>%
+  dplyr::inner_join(dplyr::bind_rows(ratings_2014, pfr_ratings), by = c("season", "team")) %>%
+  dplyr::select(season, team, div_winner, playoff_team, wins, losses, ties, win_pct,
+                points_for, points_against, season_point_diff, mov,
+                pfr_sos, srs, osrs, dsrs, games, pf_per_game, pa_per_game) %>%
   dplyr::arrange(season, team)
 
+stopifnot(!anyDuplicated(standings_all[c("season", "team")]), !anyNA(standings_all))
 table(standings_all$season)
 ```
 
@@ -789,8 +792,8 @@ build_game_dataset <- function(games) {
     dplyr::arrange(season, week, game_date, kickoff_et, home_team)
 }
 
-historical_games <- build_game_dataset(pfr_games)
-test_data <- build_game_dataset(pfr_2026)
+historical_games <- build_game_dataset(reg_games)
+test_data <- build_game_dataset(games_2026)
 
 train_data      <- historical_games %>% dplyr::filter(season %in% 2015:2024)
 validation_data <- historical_games %>% dplyr::filter(season == 2025)
