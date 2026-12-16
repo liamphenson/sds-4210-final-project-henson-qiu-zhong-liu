@@ -39,10 +39,11 @@ Notes:
       test  <- readr::read_csv("data/processed/test_2026.csv",
                                col_types = readr::spec(train))
 
-Sources: Pro Football Reference (game results, 2026 schedule, standings),
-nflreadr / nflfastR (play-by-play EPA; schedules: locations, rest, division
-games), and the engineered features (consistency, SoS) from the Feature
-Engineering part of the notebook.
+Sources: nflreadr schedules (games, dates, weekdays, scores, team records,
+playoff flags, locations, rest, division games), nflreadr / nflfastR
+play-by-play (EPA), Pro Football Reference (actual kickoff times; the srs,
+osrs, dsrs, and pfr_sos ratings), and the engineered features (consistency,
+SoS) from the Feature Engineering part of the notebook.
 
 -------------------
 GAME COLUMNS (1-14)
@@ -135,8 +136,7 @@ the team's PREVIOUS regular season. Role: predictor.
                                            consistent).
    18     39   sos                numeric  Strength of schedule: average win
                                            percentage of the opponents faced.
-   19     40   div_winner         integer  1 if the team won its division (Pro
-                                           Football Reference standings), else 0.
+   19     40   div_winner         integer  1 if the team won its division, else 0.
    20     41   playoff_team       integer  1 if the team made the playoffs
                                            (division winner or wild card), else 0.
    21     42   wins               numeric  Wins.

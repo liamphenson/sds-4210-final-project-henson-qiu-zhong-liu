@@ -18,6 +18,7 @@ params:
   threads: 4
 ---
 
+```{=html}
 <style>
 body {font-size:16px;line-height:1.58;color:#20344a}
 h1,h2,h3 {color:#142f4b;font-weight:600;line-height:1.22}
@@ -35,6 +36,7 @@ blockquote {background:#eef7f5;border-left:4px solid #08827a;font-size:16px}
 pre {font-size:13px}
 @media print {#TOC,.code-folding-btn,.code-folding,.code-menu {display:none!important} .toc-content{width:100%!important} tr,figure,img {break-inside:avoid} h1,h2{break-after:avoid}}
 </style>
+```
 
 ```{r setup, include=FALSE, warning=FALSE}
 knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE, error=FALSE,
@@ -64,7 +66,7 @@ pal <- c(GBM="#087b72", BART="#654aa4", Elo="#ac501c", Home="#607c8c",
          Ridge="#306499")
 ```
 
-**Forecast origin · September 8, 2026, before Week 1**  
+**Forecast origin · September 8, 2026, before Week 1**\
 **Evaluation · 2021–2025 for game probabilities and 2023–2025 for team wins**
 
 Can shallow boosted trees or Bayesian additive regression trees (BART) improve on a preseason Elo rating? We use nested, expanding-window validation to tune both classifiers, estimate a tie rate from prior seasons and sum win probabilities over each team's schedule.
@@ -740,4 +742,3 @@ best_mae <- min(gb_mae,bart_mae)
 The model with the smallest game-level Brier score need not give the smallest season error. Several small errors in the same direction for one team accumulate when we sum its probabilities across a season. In the archived run, boosting led on Brier score, while Elo had the lowest win MAE. Boosting was within 0.01 wins of the published dynamic model with frozen quarterback information.
 
 Three backtest seasons offer limited evidence about small differences. Teams share opponents and games, so these 96 errors are dependent. The group's dynamic simulators update team strength within simulated seasons, while these trees hold it fixed. Roster changes, injuries and unexpected quarterback switches remain unmodeled. A future test could update team strength within each simulated path and evaluate new seasons using the same preseason cutoff.
-
