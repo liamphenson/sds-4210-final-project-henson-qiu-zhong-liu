@@ -2195,5 +2195,3 @@ ggplot(tidyr::pivot_longer(cumulative_scores, c(Selected, `Bradley-Terry EPA`),
 - Pro-Football-Reference. [2015 season game table](https://www.pro-football-reference.com/years/2015/games.htm) (supplied historical exports; scores checked against nflverse).
 
 - nflverse. [Weekly player statistics loader](https://nflreadr.nflverse.com/reference/load_player_stats.html) and [player statistics data dictionary](https://nflreadr.nflverse.com/articles/dictionary_player_stats.html).
-
-- nflfastR. [NFL statistics variables and historical field-name changes](https://nflfastr.com/articles/stats_variables.html).
