@@ -1,0 +1,235 @@
+----------------------------------
+NFL Game Data Column Reference
+----------------------------------
+
+Produced by the latest version of data_preprocessing_fix_FE.Rmd 
+("Building Final Datasets with Pro Football Reference").
+
+One row per regular-season game. All four files have exactly the same 56
+columns, in the same order and with the same types:
+
+  train_2015_2024.csv        2623 games  (2015-2024; model selection training)
+  validation_2025.csv         272 games  (2025; model selection validation)
+  train_full_2015_2025.csv   2895 games  (2015-2025; final model training for 
+  selected model)
+  test_2026.csv               272 games  (2026; final model testing)
+
+Column roles:
+  identifier  Describes the game. Use for joining, sorting, or splitting, not as
+              a raw predictor (season, week, and weekday can be engineered into
+              predictors if needed).
+  predictor   Known before kickoff for every game, including all 2026 games.
+  response    The variable to predict. NA in test_2026.csv.
+
+Notes:
+  - home_prev_* and away_prev_* columns are team statistics from the season
+    BEFORE the game's season (e.g., 2026 games use 2025 statistics), so they
+    are known before kickoff. 2015 games use 2014 statistics; the 2014
+    standings were rebuilt from nflreadr game results.
+  - No file has missing values outside home_win. Betting spreads are
+    deliberately excluded because sportsbooks only post them about a week
+    before each game.
+  - Types are as created in the notebook. readr::read_csv() reads the integer
+    columns back as numeric (double) by default; values are unchanged.
+  - home_win is entirely NA in test_2026.csv, so readr will guess it as
+    logical. To read every file with identical types, reuse the training
+    file's column specification:
+
+      train <- readr::read_csv("data/processed/train_2015_2024.csv")
+      test  <- readr::read_csv("data/processed/test_2026.csv",
+                               col_types = readr::spec(train))
+
+Sources: nflreadr schedules (games, dates, weekdays, scores, team records,
+playoff flags, locations, rest, division games), nflreadr / nflfastR
+play-by-play (EPA), Pro Football Reference (actual kickoff times; the srs,
+osrs, dsrs, and pfr_sos ratings), and the engineered features (consistency,
+SoS) from the Feature Engineering part of the notebook.
+
+-------------------
+GAME COLUMNS (1-14)
+-------------------
+
+ 1. game_id
+    Type: character | Role: identifier
+    nflverse game ID (season_week_away_home, using the team abbreviations
+    nflreadr used at the time).
+
+ 2. season
+    Type: integer | Role: identifier
+    NFL season (the year the season starts; January games belong to the
+    previous year's season).
+
+ 3. week
+    Type: integer | Role: identifier
+    Regular-season week (1-17 through 2020, 1-18 from 2021).
+
+ 4. game_date
+    Type: date (yyyy-mm-dd) | Role: identifier
+    Date of the game.
+
+ 5. weekday
+    Type: character | Role: identifier
+    Day of the week of the game (Thu, Sun, Mon, ...).
+
+ 6. kickoff_et
+    Type: time (hh:mm:ss) | Role: identifier
+    Kickoff time in Eastern Time (from Pro Football Reference; 2026 times are
+    as scheduled).
+
+ 7. home_team
+    Type: character | Role: identifier
+    Home team abbreviation, standardized across relocations and renames
+    (LA = Rams, LAC = Chargers, LV = Raiders, WAS = Washington). For
+    neutral-site games, the designated home team.
+
+ 8. away_team
+    Type: character | Role: identifier
+    Away team abbreviation (same standardization as home_team).
+
+ 9. international
+    Type: integer | Role: predictor
+    1 if the game was played outside the United States, else 0 (nflreadr
+    neutral-site games, excluding domestic relocations).
+
+10. primetime
+    Type: integer | Role: predictor
+    1 if kickoff was at or after 7:00 PM ET (Thursday, Sunday, Monday,
+    Saturday, and holiday night games), else 0.
+
+11. div_game
+    Type: integer | Role: predictor
+    1 if the two teams are in the same division, else 0 (nflreadr).
+
+12. home_rest
+    Type: integer | Role: predictor
+    Days since the home team's previous game (nflreadr). Week 1 = 7 for every
+    team; a bye week gives 13-14.
+
+13. away_rest
+    Type: integer | Role: predictor
+    Days since the away team's previous game (nflreadr). Week 1 = 7 for every
+    team; a bye week gives 13-14.
+
+14. home_win
+    Type: integer | Role: RESPONSE
+    1 if the home team won, 0 if it lost or tied (0-2 ties per season).
+    NA in test_2026.csv.
+
+--------------------
+TEAM COLUMNS (15-56)
+--------------------
+
+Each team statistic below appears twice: once for the home team
+(home_prev_<name>, columns 15-35) and once for the away team
+(away_prev_<name>, columns 36-56), in the order listed. All values are from
+the team's PREVIOUS regular season. Role: predictor.
+
+ #home  #away  <name>             Type     Description
+ -----  -----  -----------------  -------  -------------------------------------
+   15     36   off_epa            numeric  Offensive EPA per play (rush and pass
+                                           plays; higher = better offense).
+   16     37   def_epa            numeric  Defensive EPA per play allowed (rush
+                                           and pass plays; lower = better
+                                           defense).
+   17     38   consistency_sd     numeric  Standard deviation of the team's game
+                                           point differentials (lower = more
+                                           consistent).
+   18     39   sos                numeric  Strength of schedule: average win
+                                           percentage of the opponents faced.
+   19     40   div_winner         integer  1 if the team won its division, else 0.
+   20     41   playoff_team       integer  1 if the team made the playoffs
+                                           (division winner or wild card), else 0.
+   21     42   wins               numeric  Wins.
+   22     43   losses             numeric  Losses.
+   23     44   ties               numeric  Ties.
+   24     45   win_pct            numeric  Win percentage, with ties counted as
+                                           half a win.
+   25     46   points_for         numeric  Total points scored.*
+   26     47   points_against     numeric  Total points allowed.*
+   27     48   season_point_diff  numeric  Point differential, points_for -
+                                           points_against.*
+   28     49   mov                numeric  Margin of victory: average point
+                                           differential per game.
+   29     50   pfr_sos            numeric  Pro Football Reference strength of
+                                           schedule: average SRS of the opponents
+                                           faced (points per game vs. average).
+   30     51   srs                numeric  Simple Rating System: team quality in
+                                           points per game relative to an average
+                                           team, adjusted for opponents
+                                           (srs = mov + pfr_sos = osrs + dsrs).
+   31     52   osrs               numeric  Offensive SRS: offensive quality in
+                                           points per game relative to average,
+                                           adjusted for opponents.
+   32     53   dsrs               numeric  Defensive SRS: defensive quality in
+                                           points per game relative to average,
+                                           adjusted for opponents (higher =
+                                           better defense).
+   33     54   games              numeric  Games played (16 through 2020, 17 from
+                                           2021).
+   34     55   pf_per_game        numeric  Points scored per game.
+   35     56   pa_per_game        numeric  Points allowed per game.
+
+ * Season totals are not comparable between 16-game (through 2020) and 17-game
+   seasons; use the per-game versions (win_pct, mov, pf_per_game, pa_per_game)
+   where that matters.
+
+
+ALL COLUMNS IN ORDER
+--------------------
+
+ 1  game_id
+ 2  season
+ 3  week
+ 4  game_date
+ 5  weekday
+ 6  kickoff_et
+ 7  home_team
+ 8  away_team
+ 9  international
+10  primetime
+11  div_game
+12  home_rest
+13  away_rest
+14  home_win
+15  home_prev_off_epa
+16  home_prev_def_epa
+17  home_prev_consistency_sd
+18  home_prev_sos
+19  home_prev_div_winner
+20  home_prev_playoff_team
+21  home_prev_wins
+22  home_prev_losses
+23  home_prev_ties
+24  home_prev_win_pct
+25  home_prev_points_for
+26  home_prev_points_against
+27  home_prev_season_point_diff
+28  home_prev_mov
+29  home_prev_pfr_sos
+30  home_prev_srs
+31  home_prev_osrs
+32  home_prev_dsrs
+33  home_prev_games
+34  home_prev_pf_per_game
+35  home_prev_pa_per_game
+36  away_prev_off_epa
+37  away_prev_def_epa
+38  away_prev_consistency_sd
+39  away_prev_sos
+40  away_prev_div_winner
+41  away_prev_playoff_team
+42  away_prev_wins
+43  away_prev_losses
+44  away_prev_ties
+45  away_prev_win_pct
+46  away_prev_points_for
+47  away_prev_points_against
+48  away_prev_season_point_diff
+49  away_prev_mov
+50  away_prev_pfr_sos
+51  away_prev_srs
+52  away_prev_osrs
+53  away_prev_dsrs
+54  away_prev_games
+55  away_prev_pf_per_game
+56  away_prev_pa_per_game
